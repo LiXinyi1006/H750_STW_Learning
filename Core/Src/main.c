@@ -46,7 +46,8 @@ FDCAN_HandleTypeDef hfdcan1;
 UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
-static uint8_t uart1_rx_byte;
+static FDCAN_RxHeaderTypeDef can_rx_header;
+static uint8_t can_rx_data[8];
 
 
 /* USER CODE END PV */
@@ -102,75 +103,30 @@ int main(void)
   MX_FDCAN1_Init();
   /* USER CODE BEGIN 2 */
 FDCAN_FilterTypeDef can_filter = {0};
-FDCAN_TxHeaderTypeDef can_tx_header = {0};
-FDCAN_RxHeaderTypeDef can_rx_header = {0};
 
-uint8_t can_tx_data[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-uint8_t can_rx_data[8] = {0};
-
-uint8_t can_ok[]   = "FDCAN LOOPBACK OK\r\n";
-uint8_t can_fail[] = "FDCAN LOOPBACK FAIL\r\n";
-
-/* 只接收标准 ID 0x123 */
+/* 接收所有11位标准CAN帧 */
 can_filter.IdType       = FDCAN_STANDARD_ID;
 can_filter.FilterIndex  = 0;
 can_filter.FilterType   = FDCAN_FILTER_MASK;
 can_filter.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
-can_filter.FilterID1    = 0x123;
-can_filter.FilterID2    = 0x7FF;
+can_filter.FilterID1    = 0x000;
+can_filter.FilterID2    = 0x000;
 
-can_tx_header.Identifier          = 0x123;
-can_tx_header.IdType              = FDCAN_STANDARD_ID;
-can_tx_header.TxFrameType         = FDCAN_DATA_FRAME;
-can_tx_header.DataLength          = FDCAN_DLC_BYTES_8;
-can_tx_header.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
-can_tx_header.BitRateSwitch       = FDCAN_BRS_OFF;
-can_tx_header.FDFormat            = FDCAN_CLASSIC_CAN;
-can_tx_header.TxEventFifoControl  = FDCAN_NO_TX_EVENTS;
-can_tx_header.MessageMarker       = 0;
-
-if ((HAL_FDCAN_ConfigFilter(&hfdcan1, &can_filter) == HAL_OK) &&
-    (HAL_FDCAN_Start(&hfdcan1) == HAL_OK) &&
-    (HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1,
-                                    &can_tx_header,
-                                    can_tx_data) == HAL_OK))
+if (HAL_FDCAN_ConfigFilter(&hfdcan1, &can_filter) != HAL_OK)
 {
-    uint32_t start_tick = HAL_GetTick();
-
-    while ((HAL_FDCAN_GetRxFifoFillLevel(&hfdcan1,
-                                         FDCAN_RX_FIFO0) == 0U) &&
-           ((HAL_GetTick() - start_tick) < 100U))
-    {
-    }
-
-    if ((HAL_FDCAN_GetRxFifoFillLevel(&hfdcan1,
-                                      FDCAN_RX_FIFO0) > 0U) &&
-        (HAL_FDCAN_GetRxMessage(&hfdcan1,
-                                FDCAN_RX_FIFO0,
-                                &can_rx_header,
-                                can_rx_data) == HAL_OK) &&
-        (can_rx_header.Identifier == 0x123U))
-    {
-        HAL_UART_Transmit(&huart1,
-                          can_ok,
-                          sizeof(can_ok) - 1U,
-                          HAL_MAX_DELAY);
-    }
-    else
-    {
-        HAL_UART_Transmit(&huart1,
-                          can_fail,
-                          sizeof(can_fail) - 1U,
-                          HAL_MAX_DELAY);
-    }
+    Error_Handler();
 }
-else
+
+if (HAL_FDCAN_Start(&hfdcan1) != HAL_OK)
 {
-    HAL_UART_Transmit(&huart1,
-                      can_fail,
-                      sizeof(can_fail) - 1U,
-                      HAL_MAX_DELAY);
+    Error_Handler();
 }
+
+HAL_UART_Transmit(&huart1,
+                  (uint8_t *)"CAN LISTENING\r\n",
+                  sizeof("CAN LISTENING\r\n") - 1U,
+                  HAL_MAX_DELAY);
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -180,22 +136,24 @@ else
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    /* USER CODE BEGIN 3 */
-
-/* 等待 USART1 接收一个字节 */
-if (HAL_UART_Receive(&huart1,
-                     &uart1_rx_byte,
-                     1,
-                     HAL_MAX_DELAY) == HAL_OK)
+    if (HAL_FDCAN_GetRxFifoFillLevel(&hfdcan1, FDCAN_RX_FIFO0) > 0U)
 {
-    /* 将收到的字节原样发送回电脑 */
-    HAL_UART_Transmit(&huart1,
-                      &uart1_rx_byte,
-                      1,
-                      HAL_MAX_DELAY);
+    if (HAL_FDCAN_GetRxMessage(&hfdcan1,
+                               FDCAN_RX_FIFO0,
+                               &can_rx_header,
+                               can_rx_data) == HAL_OK)
+    {
+        /* CAN ID低5位是命令ID，0x01表示Heartbeat */
+        if ((can_rx_header.Identifier & 0x1FU) == 0x01U)
+        {
+            HAL_UART_Transmit(&huart1,
+                              (uint8_t *)"HEARTBEAT RX\r\n",
+                              sizeof("HEARTBEAT RX\r\n") - 1U,
+                              HAL_MAX_DELAY);
 
-    /* 每成功收到一个字节，LED 翻转一次 */
-    HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
+            HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
+        }
+    }
 }
   }
   /* USER CODE END 3 */
@@ -276,11 +234,11 @@ static void MX_FDCAN1_Init(void)
   /* USER CODE END FDCAN1_Init 1 */
   hfdcan1.Instance = FDCAN1;
   hfdcan1.Init.FrameFormat = FDCAN_FRAME_CLASSIC;
-  hfdcan1.Init.Mode = FDCAN_MODE_INTERNAL_LOOPBACK;
+  hfdcan1.Init.Mode = FDCAN_MODE_NORMAL;
   hfdcan1.Init.AutoRetransmission = ENABLE;
   hfdcan1.Init.TransmitPause = DISABLE;
   hfdcan1.Init.ProtocolException = ENABLE;
-  hfdcan1.Init.NominalPrescaler = 3;
+  hfdcan1.Init.NominalPrescaler = 6;
   hfdcan1.Init.NominalSyncJumpWidth = 10;
   hfdcan1.Init.NominalTimeSeg1 = 29;
   hfdcan1.Init.NominalTimeSeg2 = 10;
