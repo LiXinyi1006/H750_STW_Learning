@@ -21,7 +21,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <string.h>
+#include <stdio.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -31,7 +32,9 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define MOTOR_NODE_ID        8U
+#define MOTOR_TEST_SPEED     0.1f
+#define MOTOR_CAN_ID(cmd_id) (((uint32_t)MOTOR_NODE_ID << 5U) | (cmd_id))
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -48,7 +51,8 @@ UART_HandleTypeDef huart1;
 /* USER CODE BEGIN PV */
 static FDCAN_RxHeaderTypeDef can_rx_header;
 static uint8_t can_rx_data[8];
-
+static uint8_t uart_rx_byte;
+static uint8_t motor_running = 0U;
 
 /* USER CODE END PV */
 
@@ -64,7 +68,160 @@ static void MX_FDCAN1_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static HAL_StatusTypeDef CAN_Send(uint32_t id,
+                                  uint8_t *data,
+                                  uint32_t data_length)
+{
+    FDCAN_TxHeaderTypeDef tx_header = {0};
 
+    tx_header.Identifier          = id;
+    tx_header.IdType              = FDCAN_STANDARD_ID;
+    tx_header.TxFrameType         = FDCAN_DATA_FRAME;
+    tx_header.DataLength          = data_length;
+    tx_header.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
+    tx_header.BitRateSwitch       = FDCAN_BRS_OFF;
+    tx_header.FDFormat            = FDCAN_CLASSIC_CAN;
+    tx_header.TxEventFifoControl  = FDCAN_NO_TX_EVENTS;
+    tx_header.MessageMarker       = 0;
+
+    return HAL_FDCAN_AddMessageToTxFifoQ(
+        &hfdcan1, &tx_header, data);
+}
+static void UART_Print(const char *text)
+{
+    HAL_UART_Transmit(&huart1,
+                      (uint8_t *)text,
+                      strlen(text),
+                      HAL_MAX_DELAY);
+}
+static void Motor_SetAxisState(uint32_t state)
+{
+    uint8_t data[8] = {0};
+
+    /*
+     * STM32使用小端格式。
+     * 将32位状态值复制到CAN数据前4字节。
+     */
+    memcpy(&data[0], &state, sizeof(state));
+
+    CAN_Send(MOTOR_CAN_ID(0x07U),
+             data,
+             FDCAN_DLC_BYTES_4);
+}
+static void Motor_SetVelocityMode(void)
+{
+    uint8_t data[8] = {0};
+
+    uint32_t controller_mode = 2U;
+    uint32_t input_mode = 1U;
+
+    memcpy(&data[0],
+           &controller_mode,
+           sizeof(controller_mode));
+
+    memcpy(&data[4],
+           &input_mode,
+           sizeof(input_mode));
+
+    CAN_Send(MOTOR_CAN_ID(0x0BU),
+             data,
+             FDCAN_DLC_BYTES_8);
+}
+static void Motor_SetVelocity(float velocity)
+{
+    uint8_t data[8] = {0};
+    float torque_feedforward = 0.0f;
+
+    /* 前4字节为速度，单位rev/s */
+    memcpy(&data[0],
+           &velocity,
+           sizeof(velocity));
+
+    /* 后4字节为力矩前馈，当前设置为0 */
+    memcpy(&data[4],
+           &torque_feedforward,
+           sizeof(torque_feedforward));
+
+    CAN_Send(MOTOR_CAN_ID(0x0DU),
+             data,
+             FDCAN_DLC_BYTES_8);
+}
+static void Motor_Start(float velocity)
+{
+    uint8_t data[8] = {0};
+
+    /*
+     * 如果已经运行，不需要重新切换状态，
+     * 直接改变速度和方向。
+     */
+    if (motor_running != 0U)
+    {
+        Motor_SetVelocity(velocity);
+
+        if (velocity > 0.0f)
+        {
+            UART_Print("MOTOR FORWARD\r\n");
+        }
+        else
+        {
+            UART_Print("MOTOR REVERSE\r\n");
+        }
+
+        return;
+    }
+
+    /* 1. 清除错误，命令ID为0x18 */
+    CAN_Send(MOTOR_CAN_ID(0x18U),
+             data,
+             FDCAN_DLC_BYTES_0);
+
+    HAL_Delay(20);
+
+    /* 2. 先进入IDLE */
+    Motor_SetAxisState(1U);
+    HAL_Delay(20);
+
+    /* 3. 设置速度控制模式 */
+    Motor_SetVelocityMode();
+    HAL_Delay(20);
+
+    /* 4. 进入闭环 */
+    Motor_SetAxisState(8U);
+    HAL_Delay(200);
+
+    /* 5. 发送目标速度 */
+    Motor_SetVelocity(velocity);
+
+    motor_running = 1U;
+
+    if (velocity > 0.0f)
+    {
+        UART_Print("MOTOR FORWARD\r\n");
+    }
+    else
+    {
+        UART_Print("MOTOR REVERSE\r\n");
+    }
+}
+static void Motor_Stop(void)
+{
+    if (motor_running == 0U)
+    {
+        UART_Print("MOTOR ALREADY IDLE\r\n");
+        return;
+    }
+
+    /* 先发送零速度 */
+    Motor_SetVelocity(0.0f);
+    HAL_Delay(100);
+
+    /* 再退出闭环，回到IDLE */
+    Motor_SetAxisState(1U);
+
+    motor_running = 0U;
+
+    UART_Print("MOTOR STOPPED\r\n");
+}
 /* USER CODE END 0 */
 
 /**
@@ -79,7 +236,7 @@ int main(void)
   /* USER CODE END 1 */
 
   /* MPU Configuration--------------------------------------------------------*/
-  MPU_Config();
+ MPU_Config();
 
   /* MCU Configuration--------------------------------------------------------*/
 
@@ -127,6 +284,8 @@ HAL_UART_Transmit(&huart1,
                   sizeof("CAN LISTENING\r\n") - 1U,
                   HAL_MAX_DELAY);
 
+      
+UART_Print("COMMANDS: S=FORWARD R=REVERSE X=STOP\r\n");
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -136,6 +295,33 @@ HAL_UART_Transmit(&huart1,
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+if (HAL_UART_Receive(&huart1,
+                     &uart_rx_byte,
+                     1U,
+                     0U) == HAL_OK)
+{
+    switch (uart_rx_byte)
+    {
+        case 'S':
+        case 's':
+            Motor_Start(MOTOR_TEST_SPEED);
+            break;
+
+        case 'R':
+        case 'r':
+            Motor_Start(-MOTOR_TEST_SPEED);
+            break;
+
+        case 'X':
+        case 'x':
+            Motor_Stop();
+            break;
+
+        default:
+            break;
+    }
+}
+
     if (HAL_FDCAN_GetRxFifoFillLevel(&hfdcan1, FDCAN_RX_FIFO0) > 0U)
 {
     if (HAL_FDCAN_GetRxMessage(&hfdcan1,
@@ -144,15 +330,34 @@ HAL_UART_Transmit(&huart1,
                                can_rx_data) == HAL_OK)
     {
         /* CAN ID低5位是命令ID，0x01表示Heartbeat */
-        if ((can_rx_header.Identifier & 0x1FU) == 0x01U)
-        {
-            HAL_UART_Transmit(&huart1,
-                              (uint8_t *)"HEARTBEAT RX\r\n",
-                              sizeof("HEARTBEAT RX\r\n") - 1U,
-                              HAL_MAX_DELAY);
+        /* 收到任意标准CAN帧都进行提示 */
+/* 节点8的心跳帧ID为0x101 */
+if (can_rx_header.Identifier == 0x101)
+{
+    uint32_t axis_error =
+        ((uint32_t)can_rx_data[0]) |
+        ((uint32_t)can_rx_data[1] << 8) |
+        ((uint32_t)can_rx_data[2] << 16) |
+        ((uint32_t)can_rx_data[3] << 24);
 
-            HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
-        }
+    uint8_t axis_state = can_rx_data[4];
+
+    char heartbeat_text[80];
+
+    int length = snprintf(heartbeat_text,
+                          sizeof(heartbeat_text),
+                          "HEARTBEAT state=%u error=0x%08lX flags=0x%02X\r\n",
+                          axis_state,
+                          (unsigned long)axis_error,
+                          can_rx_data[5]);
+
+    HAL_UART_Transmit(&huart1,
+                      (uint8_t *)heartbeat_text,
+                      length,
+                      HAL_MAX_DELAY);
+
+    HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
+}
     }
 }
   }
@@ -235,10 +440,10 @@ static void MX_FDCAN1_Init(void)
   hfdcan1.Instance = FDCAN1;
   hfdcan1.Init.FrameFormat = FDCAN_FRAME_CLASSIC;
   hfdcan1.Init.Mode = FDCAN_MODE_NORMAL;
-  hfdcan1.Init.AutoRetransmission = ENABLE;
+  hfdcan1.Init.AutoRetransmission = DISABLE;
   hfdcan1.Init.TransmitPause = DISABLE;
   hfdcan1.Init.ProtocolException = ENABLE;
-  hfdcan1.Init.NominalPrescaler = 6;
+  hfdcan1.Init.NominalPrescaler = 3;
   hfdcan1.Init.NominalSyncJumpWidth = 10;
   hfdcan1.Init.NominalTimeSeg1 = 29;
   hfdcan1.Init.NominalTimeSeg2 = 10;
@@ -257,7 +462,7 @@ static void MX_FDCAN1_Init(void)
   hfdcan1.Init.RxBufferSize = FDCAN_DATA_BYTES_8;
   hfdcan1.Init.TxEventsNbr = 0;
   hfdcan1.Init.TxBuffersNbr = 0;
-  hfdcan1.Init.TxFifoQueueElmtsNbr = 0;
+  hfdcan1.Init.TxFifoQueueElmtsNbr = 3;
   hfdcan1.Init.TxFifoQueueMode = FDCAN_TX_FIFO_OPERATION;
   hfdcan1.Init.TxElmtSize = FDCAN_DATA_BYTES_8;
   if (HAL_FDCAN_Init(&hfdcan1) != HAL_OK)
