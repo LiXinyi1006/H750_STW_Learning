@@ -33,7 +33,7 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define MOTOR_NODE_ID        8U
-#define MOTOR_TEST_SPEED     0.1f
+#define MOTOR_TEST_SPEED     3.0f
 #define MOTOR_CAN_ID(cmd_id) (((uint32_t)MOTOR_NODE_ID << 5U) | (cmd_id))
 /* USER CODE END PD */
 
@@ -53,7 +53,15 @@ static FDCAN_RxHeaderTypeDef can_rx_header;
 static uint8_t can_rx_data[8];
 static uint8_t uart_rx_byte;
 static uint8_t motor_running = 0U;
+/* 电机反馈的原始数值，暂不转换单位 */
+static float motor_position_raw = 0.0f;
+static float motor_velocity_raw = 0.0f;
 
+/* 收到新反馈后置1 */
+static uint8_t motor_feedback_updated = 0U;
+
+/* 控制串口打印频率 */
+static uint32_t feedback_print_tick = 0U;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -295,6 +303,22 @@ UART_Print("COMMANDS: S=FORWARD R=REVERSE X=STOP\r\n");
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    /* 有新反馈时，最多每200ms打印一次 */
+if ((motor_feedback_updated != 0U) &&
+    ((uint32_t)(HAL_GetTick() - feedback_print_tick) >= 200U))
+{
+    feedback_print_tick = HAL_GetTick();
+    motor_feedback_updated = 0U;
+
+    char text[100];
+
+    snprintf(text, sizeof(text),
+             "FEEDBACK pos_raw=%.3f vel_raw=%.3f\r\n",
+             (double)motor_position_raw,
+             (double)motor_velocity_raw);
+
+    UART_Print(text);
+}
 if (HAL_UART_Receive(&huart1,
                      &uart_rx_byte,
                      1U,
@@ -357,6 +381,18 @@ if (can_rx_header.Identifier == 0x101)
                       HAL_MAX_DELAY);
 
     HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
+}
+/* 节点8的位置/速度反馈：(8 << 5) | 0x09 = 0x109 */
+if ((can_rx_header.IdType == FDCAN_STANDARD_ID) &&
+    (can_rx_header.RxFrameType == FDCAN_DATA_FRAME) &&
+    (can_rx_header.Identifier == MOTOR_CAN_ID(0x09U)) &&
+    (can_rx_header.DataLength == FDCAN_DLC_BYTES_8))
+{
+    /* 前4字节：位置；后4字节：速度 */
+    memcpy(&motor_position_raw, &can_rx_data[0], sizeof(float));
+    memcpy(&motor_velocity_raw, &can_rx_data[4], sizeof(float));
+
+    motor_feedback_updated = 1U;
 }
     }
 }
