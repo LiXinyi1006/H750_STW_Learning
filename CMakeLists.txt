@@ -44,12 +44,17 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user sources here
+    # 用户代码分层：板级CAN -> STW设备驱动 -> 串口测试应用。
+    00ProjectRoot/0_BoardBSP/FDCAN/bsp_can.c
+    00ProjectRoot/1_Devices/STW_Motor/stw_motor.c
+    00ProjectRoot/4_Application/MotorTest/motor_test.c
 )
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user defined include paths
+    00ProjectRoot/0_BoardBSP/FDCAN
+    00ProjectRoot/1_Devices/STW_Motor
+    00ProjectRoot/4_Application/MotorTest
 )
 
 # Add project symbols (macros)
