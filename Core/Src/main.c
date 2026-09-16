@@ -23,6 +23,7 @@
 /* USER CODE BEGIN Includes */
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -35,6 +36,11 @@
 #define MOTOR_NODE_ID        8U
 #define MOTOR_TEST_SPEED     3.0f
 #define MOTOR_CAN_ID(cmd_id) (((uint32_t)MOTOR_NODE_ID << 5U) | (cmd_id))
+// #define POSITION_KP           1.0f  /* 误差1°，输出轴速度为1°/s */
+// #define POSITION_MAX_SPEED   15.0f  /* 输出轴最大速度：15°/s */
+// #define POSITION_TOLERANCE    1.0f  /* 误差进入±1°时发送零速度 */
+// #define POSITION_PERIOD_MS    20U  /* 约每20ms计算一次 */
+#define FEEDBACK_TIMEOUT_MS  500U  /* 超过500ms无位置反馈则退出 */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -62,6 +68,18 @@ static uint8_t motor_feedback_updated = 0U;
 
 /* 控制串口打印频率 */
 static uint32_t feedback_print_tick = 0U;
+/* 记录零点对应的电机轴位置 */
+static float zero_position = 0.0f;
+
+/* 是否已经收到过有效的位置反馈 */
+static uint8_t motor_feedback_valid = 0U;
+static uint8_t zero_valid = 0U;
+// static uint8_t position_control_enabled = 0U;
+
+// static float target_angle = 30.0f;
+static uint32_t motor_feedback_tick = 0U;
+// static uint32_t position_control_tick = 0U;
+// static uint32_t position_start_tick = 0U;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -135,7 +153,8 @@ static void Motor_SetVelocityMode(void)
              data,
              FDCAN_DLC_BYTES_8);
 }
-static void Motor_SetVelocity(float velocity)
+/* 返回CAN发送入队结果；因此返回类型不能是void（无返回值）。 */
+static HAL_StatusTypeDef Motor_SetVelocity(float velocity)
 {
     uint8_t data[8] = {0};
     float torque_feedforward = 0.0f;
@@ -150,9 +169,9 @@ static void Motor_SetVelocity(float velocity)
            &torque_feedforward,
            sizeof(torque_feedforward));
 
-    CAN_Send(MOTOR_CAN_ID(0x0DU),
-             data,
-             FDCAN_DLC_BYTES_8);
+    return CAN_Send(MOTOR_CAN_ID(0x0DU),
+                data,
+                FDCAN_DLC_BYTES_8);
 }
 static void Motor_Start(float velocity)
 {
@@ -192,7 +211,9 @@ static void Motor_Start(float velocity)
     /* 3. 设置速度控制模式 */
     Motor_SetVelocityMode();
     HAL_Delay(20);
-
+    /* 避免进入闭环时使用上次残留的速度目标 */
+    Motor_SetVelocity(0.0f);
+    HAL_Delay(20);
     /* 4. 进入闭环 */
     Motor_SetAxisState(8U);
     HAL_Delay(200);
@@ -213,6 +234,7 @@ static void Motor_Start(float velocity)
 }
 static void Motor_Stop(void)
 {
+    // position_control_enabled = 0U; /* 位置P控制已暂停，其变量也已注释。 */
     if (motor_running == 0U)
     {
         UART_Print("MOTOR ALREADY IDLE\r\n");
@@ -305,19 +327,23 @@ UART_Print("COMMANDS: S=FORWARD R=REVERSE X=STOP\r\n");
     /* USER CODE BEGIN 3 */
     /* 有新反馈时，最多每200ms打印一次 */
 if ((motor_feedback_updated != 0U) &&
-    ((uint32_t)(HAL_GetTick() - feedback_print_tick) >= 200U))
+    ((uint32_t)(HAL_GetTick() - feedback_print_tick) >= 1000U))
 {
     feedback_print_tick = HAL_GetTick();
     motor_feedback_updated = 0U;
 
-    char text[100];
+    /* 根据实测：输出轴一圈对应8个电机轴转数 */
+float output_angle =
+    (motor_position_raw - zero_position) * 45.0f;
 
-    snprintf(text, sizeof(text),
-             "FEEDBACK pos_raw=%.3f vel_raw=%.3f\r\n",
-             (double)motor_position_raw,
-             (double)motor_velocity_raw);
+char text[100];
 
-    UART_Print(text);
+snprintf(text, sizeof(text),
+         "ANGLE=%.2f deg pos_raw=%.3f\r\n",
+         (double)output_angle,
+         (double)motor_position_raw);
+
+UART_Print(text);
 }
 if (HAL_UART_Receive(&huart1,
                      &uart_rx_byte,
@@ -328,21 +354,41 @@ if (HAL_UART_Receive(&huart1,
     {
         case 'S':
         case 's':
+        // position_control_enabled = 0U; /* 位置P控制已暂停。 */
             Motor_Start(MOTOR_TEST_SPEED);
             break;
 
         case 'R':
         case 'r':
+        // position_control_enabled = 0U; /* 位置P控制已暂停。 */
             Motor_Start(-MOTOR_TEST_SPEED);
             break;
 
         case 'X':
         case 'x':
+        // position_control_enabled = 0U; /* 位置P控制已暂停。 */
             Motor_Stop();
             break;
-
-        default:
-            break;
+        case 'Z':
+        case 'z':
+    if (motor_running != 0U)
+    {
+        UART_Print("SEND X BEFORE Z\r\n");
+    }
+    else if ((motor_feedback_valid == 0U) ||
+             ((uint32_t)(HAL_GetTick() - motor_feedback_tick)
+                 > FEEDBACK_TIMEOUT_MS) ||
+             !isfinite(motor_position_raw))
+    {
+        UART_Print("NO FRESH POSITION\r\n");
+    }
+    else
+    {
+        zero_position = motor_position_raw;
+        zero_valid = 1U;
+        UART_Print("ZERO SET\r\n");
+    }
+    break;
     }
 }
 
@@ -366,19 +412,19 @@ if (can_rx_header.Identifier == 0x101)
 
     uint8_t axis_state = can_rx_data[4];
 
-    char heartbeat_text[80];
+    // char heartbeat_text[80];
 
-    int length = snprintf(heartbeat_text,
-                          sizeof(heartbeat_text),
-                          "HEARTBEAT state=%u error=0x%08lX flags=0x%02X\r\n",
-                          axis_state,
-                          (unsigned long)axis_error,
-                          can_rx_data[5]);
+    // int length = snprintf(heartbeat_text,
+    //                       sizeof(heartbeat_text),
+    //                       "HEARTBEAT state=%u error=0x%08lX flags=0x%02X\r\n",
+    //                       axis_state,
+    //                       (unsigned long)axis_error,
+    //                       can_rx_data[5]);
 
-    HAL_UART_Transmit(&huart1,
-                      (uint8_t *)heartbeat_text,
-                      length,
-                      HAL_MAX_DELAY);
+    // HAL_UART_Transmit(&huart1,
+    //                   (uint8_t *)heartbeat_text,
+    //                   length,
+    //                   HAL_MAX_DELAY);
 
     HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
 }
@@ -393,6 +439,8 @@ if ((can_rx_header.IdType == FDCAN_STANDARD_ID) &&
     memcpy(&motor_velocity_raw, &can_rx_data[4], sizeof(float));
 
     motor_feedback_updated = 1U;
+    motor_feedback_valid = 1U;
+    motor_feedback_tick = HAL_GetTick();
 }
     }
 }
