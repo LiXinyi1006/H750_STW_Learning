@@ -28,7 +28,20 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+/* 一台电机的数据记录 */
+typedef struct
+{
+    float position_rev;       /* 电机轴累计位置，单位：转 */
+    float velocity_rev_s;     /* 电机轴速度，单位：转/秒 */
+    float zero_position_rev;  /* 软件零点对应的位置 */
 
+    uint8_t run_requested;    /* 程序已发送启动请求，不代表实际启动成功 */
+    uint8_t feedback_updated; /* 收到新位置反馈后置1，打印后清零 */
+    uint8_t feedback_valid;   /* 是否收到过位置反馈 */
+    uint8_t zero_valid;       /* 是否执行过软件设零 */
+
+    uint32_t feedback_tick;   /* 最近一次接收位置反馈的时间，单位ms */
+} Motor_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -60,28 +73,24 @@ UART_HandleTypeDef huart1;
 static FDCAN_RxHeaderTypeDef can_rx_header;
 static uint8_t can_rx_data[8];
 static uint8_t uart_rx_byte;
-static uint8_t motor_running = 0U;
-/* 电机反馈的原始数值，暂不转换单位 */
-static float motor_position_raw = 0.0f;
-static float motor_velocity_raw = 0.0f;
 
-/* 收到新反馈后置1 */
-static uint8_t motor_feedback_updated = 0U;
+
+
+
 
 /* 控制串口打印频率 */
-static uint32_t feedback_print_tick = 0U;
+static uint32_t feedback_print_tick = 0U;/* 串口显示的计时 */
 /* 记录零点对应的电机轴位置 */
-static float zero_position = 0.0f;
 
-/* 是否已经收到过有效的位置反馈 */
-static uint8_t motor_feedback_valid = 0U;
-static uint8_t zero_valid = 0U;
-// static uint8_t position_control_enabled = 0U;
 
-// static float target_angle = 30.0f;
-static uint32_t motor_feedback_tick = 0U;
+
+
+
+
 // static uint32_t position_control_tick = 0U;
 // static uint32_t position_start_tick = 0U;
+/* 创建节点8的数据记录，所有成员初始值均为0 */
+static Motor_t motor8 = {0}; /* 电机数据 */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -186,7 +195,7 @@ static void Motor_Start(uint8_t node_id, float velocity)
      * 如果已经运行，不需要重新切换状态，
      * 直接改变速度和方向。
      */
-    if (motor_running != 0U)
+    if (motor8.run_requested != 0U)
     {
         Motor_SetVelocity(node_id, velocity);
 
@@ -226,7 +235,7 @@ static void Motor_Start(uint8_t node_id, float velocity)
     /* 5. 发送目标速度 */
     Motor_SetVelocity(node_id, velocity);
 
-    motor_running = 1U;
+    motor8.run_requested = 1U;
 
     if (velocity > 0.0f)
     {
@@ -240,7 +249,7 @@ static void Motor_Start(uint8_t node_id, float velocity)
 static void Motor_Stop(uint8_t node_id)
 {
     // position_control_enabled = 0U; /* 位置P控制已暂停，其变量也已注释。 */
-    if (motor_running == 0U)
+    if (motor8.run_requested == 0U)
     {
         UART_Print("MOTOR ALREADY IDLE\r\n");
         return;
@@ -253,7 +262,7 @@ static void Motor_Stop(uint8_t node_id)
     /* 再退出闭环，回到IDLE */
     Motor_SetAxisState(node_id, 1U);
 
-    motor_running = 0U;
+    motor8.run_requested = 0U;
 
     UART_Print("MOTOR STOPPED\r\n");
 }
@@ -331,22 +340,22 @@ UART_Print("COMMANDS: S=FORWARD R=REVERSE X=STOP\r\n");
 
     /* USER CODE BEGIN 3 */
     /* 有新反馈时，最多每200ms打印一次 */
-if ((motor_feedback_updated != 0U) &&
+if ((motor8.feedback_updated != 0U) &&
     ((uint32_t)(HAL_GetTick() - feedback_print_tick) >= 1000U))
 {
     feedback_print_tick = HAL_GetTick();
-    motor_feedback_updated = 0U;
+    motor8.feedback_updated = 0U;
 
     /* 根据实测：输出轴一圈对应8个电机轴转数 */
 float output_angle =
-    (motor_position_raw - zero_position) * 45.0f;
+    (motor8.position_rev - motor8.zero_position_rev) * 45.0f;
 
 char text[100];
 
 snprintf(text, sizeof(text),
          "ANGLE=%.2f deg pos_raw=%.3f\r\n",
          (double)output_angle,
-         (double)motor_position_raw);
+         (double)motor8.position_rev );
 
 UART_Print(text);
 }
@@ -377,21 +386,21 @@ case 'x':
 
 case 'Z':
 case 'z':
-    if (motor_running != 0U)
+    if (motor8.run_requested != 0U)
     {
         UART_Print("SEND X BEFORE Z\r\n");
     }
-    else if ((motor_feedback_valid == 0U) ||
-             ((uint32_t)(HAL_GetTick() - motor_feedback_tick)
+    else if ((motor8.feedback_valid == 0U) ||
+             ((uint32_t)(HAL_GetTick() - motor8.feedback_tick)
                  > FEEDBACK_TIMEOUT_MS) ||
-             !isfinite(motor_position_raw))
+             !isfinite(motor8.position_rev ))
     {
         UART_Print("NO FRESH POSITION\r\n");
     }
     else
     {
-        zero_position = motor_position_raw;
-        zero_valid = 1U;
+        motor8.zero_position_rev = motor8.position_rev ;
+        motor8.zero_valid = 1U;  /* 记录节点8已经设置软件零点 */
         UART_Print("ZERO SET\r\n");
     }
     break;
@@ -442,12 +451,12 @@ if ((can_rx_header.IdType == FDCAN_STANDARD_ID) &&
     (can_rx_header.DataLength == FDCAN_DLC_BYTES_8))
 {
     /* 前4字节：位置；后4字节：速度 */
-    memcpy(&motor_position_raw, &can_rx_data[0], sizeof(float));
-    memcpy(&motor_velocity_raw, &can_rx_data[4], sizeof(float));
+    memcpy(&motor8.position_rev , &can_rx_data[0], sizeof(float));
+    memcpy(&motor8.velocity_rev_s, &can_rx_data[4], sizeof(float));
 
-    motor_feedback_updated = 1U;
-    motor_feedback_valid = 1U;
-    motor_feedback_tick = HAL_GetTick();
+    motor8.feedback_updated = 1U;
+    motor8.feedback_valid = 1U;
+    motor8.feedback_tick = HAL_GetTick();
 }
     }
 }
