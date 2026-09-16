@@ -35,7 +35,9 @@
 /* USER CODE BEGIN PD */
 #define MOTOR_NODE_ID        8U
 #define MOTOR_TEST_SPEED     3.0f
-#define MOTOR_CAN_ID(cmd_id) (((uint32_t)MOTOR_NODE_ID << 5U) | (cmd_id))
+/* 由节点ID和命令ID共同生成CAN报文ID */
+#define MOTOR_CAN_ID(node_id, cmd_id) \
+    (((uint32_t)(node_id) << 5U) | (uint32_t)(cmd_id))
 // #define POSITION_KP           1.0f  /* 误差1°，输出轴速度为1°/s */
 // #define POSITION_MAX_SPEED   15.0f  /* 输出轴最大速度：15°/s */
 // #define POSITION_TOLERANCE    1.0f  /* 误差进入±1°时发送零速度 */
@@ -120,7 +122,8 @@ static void UART_Print(const char *text)
                       strlen(text),
                       HAL_MAX_DELAY);
 }
-static void Motor_SetAxisState(uint32_t state)
+/* node_id：电机编号；state：请求的运行状态 */
+static void Motor_SetAxisState(uint8_t node_id, uint32_t state)
 {
     uint8_t data[8] = {0};
 
@@ -130,11 +133,12 @@ static void Motor_SetAxisState(uint32_t state)
      */
     memcpy(&data[0], &state, sizeof(state));
 
-    CAN_Send(MOTOR_CAN_ID(0x07U),
+   CAN_Send(MOTOR_CAN_ID(node_id, 0x07U),
              data,
              FDCAN_DLC_BYTES_4);
 }
-static void Motor_SetVelocityMode(void)
+/* 为指定节点选择驱动器内部的速度控制模式 */
+static void Motor_SetVelocityMode(uint8_t node_id)
 {
     uint8_t data[8] = {0};
 
@@ -149,12 +153,13 @@ static void Motor_SetVelocityMode(void)
            &input_mode,
            sizeof(input_mode));
 
-    CAN_Send(MOTOR_CAN_ID(0x0BU),
+    CAN_Send(MOTOR_CAN_ID(node_id, 0x0BU),
              data,
              FDCAN_DLC_BYTES_8);
 }
-/* 返回CAN发送入队结果；因此返回类型不能是void（无返回值）。 */
-static HAL_StatusTypeDef Motor_SetVelocity(float velocity)
+/* velocity：电机轴目标速度，单位rev/s */
+static HAL_StatusTypeDef Motor_SetVelocity(uint8_t node_id,
+                                           float velocity)
 {
     uint8_t data[8] = {0};
     float torque_feedforward = 0.0f;
@@ -169,11 +174,11 @@ static HAL_StatusTypeDef Motor_SetVelocity(float velocity)
            &torque_feedforward,
            sizeof(torque_feedforward));
 
-    return CAN_Send(MOTOR_CAN_ID(0x0DU),
+    return CAN_Send(MOTOR_CAN_ID(node_id, 0x0DU),
                 data,
                 FDCAN_DLC_BYTES_8);
 }
-static void Motor_Start(float velocity)
+static void Motor_Start(uint8_t node_id, float velocity)
 {
     uint8_t data[8] = {0};
 
@@ -183,7 +188,7 @@ static void Motor_Start(float velocity)
      */
     if (motor_running != 0U)
     {
-        Motor_SetVelocity(velocity);
+        Motor_SetVelocity(node_id, velocity);
 
         if (velocity > 0.0f)
         {
@@ -198,28 +203,28 @@ static void Motor_Start(float velocity)
     }
 
     /* 1. 清除错误，命令ID为0x18 */
-    CAN_Send(MOTOR_CAN_ID(0x18U),
+    CAN_Send(MOTOR_CAN_ID(node_id, 0x18U),
              data,
              FDCAN_DLC_BYTES_0);
 
     HAL_Delay(20);
 
     /* 2. 先进入IDLE */
-    Motor_SetAxisState(1U);
+    Motor_SetAxisState(node_id, 1U);
     HAL_Delay(20);
 
     /* 3. 设置速度控制模式 */
-    Motor_SetVelocityMode();
+    Motor_SetVelocityMode(node_id);
     HAL_Delay(20);
     /* 避免进入闭环时使用上次残留的速度目标 */
-    Motor_SetVelocity(0.0f);
+    Motor_SetVelocity(node_id, 0.0f);
     HAL_Delay(20);
     /* 4. 进入闭环 */
-    Motor_SetAxisState(8U);
+    Motor_SetAxisState(node_id, 8U);
     HAL_Delay(200);
 
     /* 5. 发送目标速度 */
-    Motor_SetVelocity(velocity);
+    Motor_SetVelocity(node_id, velocity);
 
     motor_running = 1U;
 
@@ -232,7 +237,7 @@ static void Motor_Start(float velocity)
         UART_Print("MOTOR REVERSE\r\n");
     }
 }
-static void Motor_Stop(void)
+static void Motor_Stop(uint8_t node_id)
 {
     // position_control_enabled = 0U; /* 位置P控制已暂停，其变量也已注释。 */
     if (motor_running == 0U)
@@ -242,11 +247,11 @@ static void Motor_Stop(void)
     }
 
     /* 先发送零速度 */
-    Motor_SetVelocity(0.0f);
+    Motor_SetVelocity(node_id, 0.0f);
     HAL_Delay(100);
 
     /* 再退出闭环，回到IDLE */
-    Motor_SetAxisState(1U);
+    Motor_SetAxisState(node_id, 1U);
 
     motor_running = 0U;
 
@@ -352,25 +357,26 @@ if (HAL_UART_Receive(&huart1,
 {
     switch (uart_rx_byte)
     {
-        case 'S':
-        case 's':
-        // position_control_enabled = 0U; /* 位置P控制已暂停。 */
-            Motor_Start(MOTOR_TEST_SPEED);
-            break;
+       case 'S':
+case 's':
+    /* 当前仍以节点8验证正转 */
+    Motor_Start(MOTOR_NODE_ID, MOTOR_TEST_SPEED);
+    break;
 
-        case 'R':
-        case 'r':
-        // position_control_enabled = 0U; /* 位置P控制已暂停。 */
-            Motor_Start(-MOTOR_TEST_SPEED);
-            break;
+case 'R':
+case 'r':
+    /* 同一个节点，传入负速度 */
+    Motor_Start(MOTOR_NODE_ID, -MOTOR_TEST_SPEED);
+    break;
 
-        case 'X':
-        case 'x':
-        // position_control_enabled = 0U; /* 位置P控制已暂停。 */
-            Motor_Stop();
-            break;
-        case 'Z':
-        case 'z':
+case 'X':
+case 'x':
+    /* 停止当前测试节点 */
+    Motor_Stop(MOTOR_NODE_ID);
+    break;
+
+case 'Z':
+case 'z':
     if (motor_running != 0U)
     {
         UART_Print("SEND X BEFORE Z\r\n");
@@ -402,7 +408,8 @@ if (HAL_UART_Receive(&huart1,
         /* CAN ID低5位是命令ID，0x01表示Heartbeat */
         /* 收到任意标准CAN帧都进行提示 */
 /* 节点8的心跳帧ID为0x101 */
-if (can_rx_header.Identifier == 0x101)
+/* 当前测试节点的心跳 */
+if (can_rx_header.Identifier == MOTOR_CAN_ID(MOTOR_NODE_ID, 0x01U))
 {
     uint32_t axis_error =
         ((uint32_t)can_rx_data[0]) |
@@ -431,7 +438,7 @@ if (can_rx_header.Identifier == 0x101)
 /* 节点8的位置/速度反馈：(8 << 5) | 0x09 = 0x109 */
 if ((can_rx_header.IdType == FDCAN_STANDARD_ID) &&
     (can_rx_header.RxFrameType == FDCAN_DATA_FRAME) &&
-    (can_rx_header.Identifier == MOTOR_CAN_ID(0x09U)) &&
+    (can_rx_header.Identifier == MOTOR_CAN_ID(MOTOR_NODE_ID, 0x09U)) &&
     (can_rx_header.DataLength == FDCAN_DLC_BYTES_8))
 {
     /* 前4字节：位置；后4字节：速度 */
