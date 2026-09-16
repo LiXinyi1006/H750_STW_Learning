@@ -31,6 +31,7 @@
 /* 一台电机的数据记录 */
 typedef struct
 {
+    uint8_t node_id;           /* 这台电机的CAN节点ID，将地址与自身状态绑定 */
     float position_rev;       /* 电机轴累计位置，单位：转 */
     float velocity_rev_s;     /* 电机轴速度，单位：转/秒 */
     float zero_position_rev;  /* 软件零点对应的位置 */
@@ -90,7 +91,10 @@ static uint32_t feedback_print_tick = 0U;/* 串口显示的计时 */
 // static uint32_t position_control_tick = 0U;
 // static uint32_t position_start_tick = 0U;
 /* 创建节点8的数据记录，所有成员初始值均为0 */
-static Motor_t motor8 = {0}; /* 电机数据 */
+/* 指定节点8；其他未指定成员自动初始化为0。 */
+static Motor_t motor8 = {
+    .node_id = MOTOR_NODE_ID
+};
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -187,15 +191,24 @@ static HAL_StatusTypeDef Motor_SetVelocity(uint8_t node_id,
                 data,
                 FDCAN_DLC_BYTES_8);
 }
-static void Motor_Start(uint8_t node_id, float velocity)
+/* motor指向本次操作的电机记录，通过指针更新该电机自身的状态。 */
+static void Motor_Start(Motor_t *motor, float velocity)
 {
+    /* 防止访问空指针。 */
+    if (motor == NULL)
+    {
+        return;
+    }
+
+    /* 从传入记录取出节点ID，沿用下面的CAN发送接口。 */
+    uint8_t node_id = motor->node_id;
     uint8_t data[8] = {0};
 
     /*
      * 如果已经运行，不需要重新切换状态，
      * 直接改变速度和方向。
      */
-    if (motor8.run_requested != 0U)
+    if (motor->run_requested != 0U)
     {
         Motor_SetVelocity(node_id, velocity);
 
@@ -235,7 +248,8 @@ static void Motor_Start(uint8_t node_id, float velocity)
     /* 5. 发送目标速度 */
     Motor_SetVelocity(node_id, velocity);
 
-    motor8.run_requested = 1U;
+    /* 仅记录已请求启动，实际运行状态仍需心跳确认。 */
+    motor->run_requested = 1U;
 
     if (velocity > 0.0f)
     {
@@ -246,10 +260,16 @@ static void Motor_Start(uint8_t node_id, float velocity)
         UART_Print("MOTOR REVERSE\r\n");
     }
 }
-static void Motor_Stop(uint8_t node_id)
+/* 停止传入的电机，避免所有节点共用节点8的运行标志。 */
+static void Motor_Stop(Motor_t *motor)
 {
-    // position_control_enabled = 0U; /* 位置P控制已暂停，其变量也已注释。 */
-    if (motor8.run_requested == 0U)
+    if (motor == NULL)
+    {
+        return;
+    }
+
+    uint8_t node_id = motor->node_id;
+    if (motor->run_requested == 0U)
     {
         UART_Print("MOTOR ALREADY IDLE\r\n");
         return;
@@ -262,7 +282,7 @@ static void Motor_Stop(uint8_t node_id)
     /* 再退出闭环，回到IDLE */
     Motor_SetAxisState(node_id, 1U);
 
-    motor8.run_requested = 0U;
+    motor->run_requested = 0U;
 
     UART_Print("MOTOR STOPPED\r\n");
 }
@@ -369,19 +389,19 @@ if (HAL_UART_Receive(&huart1,
        case 'S':
 case 's':
     /* 当前仍以节点8验证正转 */
-    Motor_Start(MOTOR_NODE_ID, MOTOR_TEST_SPEED);
+    Motor_Start(&motor8, MOTOR_TEST_SPEED); /* &取得节点8记录的地址 */
     break;
 
 case 'R':
 case 'r':
     /* 同一个节点，传入负速度 */
-    Motor_Start(MOTOR_NODE_ID, -MOTOR_TEST_SPEED);
+    Motor_Start(&motor8, -MOTOR_TEST_SPEED); /* 使用同一记录，速度取负 */
     break;
 
 case 'X':
 case 'x':
     /* 停止当前测试节点 */
-    Motor_Stop(MOTOR_NODE_ID);
+    Motor_Stop(&motor8); /* 传入要停止的电机记录 */
     break;
 
 case 'Z':
