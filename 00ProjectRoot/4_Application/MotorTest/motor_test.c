@@ -170,7 +170,7 @@ static void StartPositionHold(MotorSlot *slot)
 }
 
 /* 将输出轴目标角度换算成电机轴转数，再交给驱动器执行。
- * 本阶段只允许软件零点附近±10°，方便小范围验证。
+ * 本阶段只允许软件零点附近±30°，方便小范围验证。
  */
 /* 只检查并换算目标，不发送CAN，不让电机运动。
  * 返回1：检查通过，并通过target_rev输出电机轴目标转数。
@@ -217,7 +217,7 @@ static uint8_t PrepareAngleTarget(
         return 0U;
     }
 
-    if (!isfinite(angle_deg) || fabsf(angle_deg) > 10.0f)
+    if (!isfinite(angle_deg) || fabsf(angle_deg) > 30.0f)
     {
         Motor_Print(slot, "TARGET OUT OF TEST RANGE\r\n");
         return 0U;
