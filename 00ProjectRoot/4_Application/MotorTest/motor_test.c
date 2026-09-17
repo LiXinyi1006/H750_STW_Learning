@@ -114,6 +114,73 @@ static void StartPositionHold(void)
     /* 这里只确认命令已入队，不能直接宣布电机已经闭环 */
     UART_Print("POSITION HOLD REQUESTED\r\n");
 }
+
+/* 将输出轴目标角度换算成电机轴转数，再交给驱动器执行。
+ * 本阶段只允许软件零点附近±10°，方便小范围验证。
+ */
+static void MoveToAngle(float angle_deg)
+{
+    uint32_t now = HAL_GetTick();
+
+    /* 先用Z建立软件零点，目标角度才有明确参考 */
+    if (motor8.zero_valid == 0U)
+    {
+        UART_Print("SET ZERO FIRST: X THEN Z\r\n");
+        return;
+    }
+
+    /* 必须先用P进入位置控制 */
+    if (position_requested == 0U ||
+        motor8.run_requested == 0U)
+    {
+        UART_Print("SEND P FIRST\r\n");
+        return;
+    }
+
+    /* 请求标志不能代替实际状态：检查近期心跳 */
+    if (motor8.heartbeat_valid == 0U ||
+        (uint32_t)(now - motor8.heartbeat_tick) > 1000U ||
+        motor8.axis_state != STW_STATE_CLOSED_LOOP ||
+        motor8.axis_error != 0U)
+    {
+        UART_Print("POSITION CONTROL NOT READY\r\n");
+        return;
+    }
+
+    /* 没有近期位置反馈，就不下发新的运动目标 */
+    if (motor8.feedback_valid == 0U ||
+        (uint32_t)(now - motor8.feedback_tick) > FEEDBACK_TIMEOUT_MS ||
+        !isfinite(motor8.position_rev))
+    {
+        UART_Print("NO FRESH POSITION\r\n");
+        return;
+    }
+
+    /* 这里只限制目标范围，不是完整的机械限位保护 */
+    if (!isfinite(angle_deg) || fabsf(angle_deg) > 10.0f)
+    {
+        UART_Print("TARGET OUT OF TEST RANGE\r\n");
+        return;
+    }
+
+    /* 输出轴360°对应电机轴8转 */
+    float target_rev =
+        motor8.zero_position_rev + angle_deg * GEAR_RATIO / 360.0f;
+
+    if (Motor_SetPosition(
+            test_can, motor8.node_id, target_rev) != HAL_OK)
+    {
+        UART_Print("POSITION TARGET TX FAIL\r\n");
+        return;
+    }
+
+    /* SENT只表示发送入队，是否到位需要观察ANGLE */
+    char text[64];
+    snprintf(text, sizeof(text),
+             "TARGET SENT=%.2f deg\r\n", (double)angle_deg);
+    UART_Print(text);
+}
+
 static void HandleCommand(uint8_t command)
 {
     switch (command)
@@ -175,6 +242,20 @@ static void HandleCommand(uint8_t command)
                     case 'P': case 'p':
             StartPositionHold();
             break;
+        case '+':
+            /* 到软件零点正方向10°，不是增加10° */
+            MoveToAngle(10.0f);
+            break;
+
+        case '-':
+            /* 到软件零点负方向10° */
+            MoveToAngle(-10.0f);
+            break;
+
+        case '0':
+            /* 数字0：回到软件零点，并保持位置 */
+            MoveToAngle(0.0f);
+            break;    
         default:
             break;
     }
@@ -193,7 +274,9 @@ HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can, UART_HandleTypeDef *u
     motor8.node_id = TEST_NODE_ID;
     print_tick = 0U;
     UART_Print("CAN LISTENING\r\n");
-    UART_Print("COMMANDS: S=FORWARD R=REVERSE X=IDLE Z=ZERO P=HOLD\r\n");
+    UART_Print(
+    "COMMANDS: S=FORWARD R=REVERSE X=IDLE Z=ZERO P=HOLD "
+    "+=10deg -=-10deg 0=ZERO TARGET\r\n");
     return HAL_OK;
 }
 
