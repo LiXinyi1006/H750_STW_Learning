@@ -14,32 +14,50 @@
 #define FEEDBACK_TIMEOUT_MS   500U
 #define PRINT_PERIOD_MS       1000U
 
-/* 每个槽位独立保存反馈、零点和模式请求，避免两台电机相互覆盖。
- * 节点ID是CAN地址，不是数组下标：节点8在第0项，节点1在第1项。
- * 第二台暂按相同的8:1减速比配置；若型号不同，测试前修改本表。
- * 扩展电机时在表中增加一行即可，不复制控制函数。
+/* 两条CAN总线：数组下标0对应FDCAN1，下标1对应FDCAN2 */
+#define CAN_BUS_COUNT 2U
+
+/* 串口指令只给出节点号、不指定总线时使用。
+ * 节点号在两条总线上保持全局唯一，所以仍能唯一定位到一台电机。
  */
+#define ANY_BUS_INDEX 0xFFU
+
 typedef struct
 {
     uint8_t node_id;
     float gear_ratio;
+    uint8_t bus_index; /* 电机属于哪条CAN总线 */
 } MotorConfig;
 
+/* bus_index必须小于CAN_BUS_COUNT，它是can_buses[]的下标。 */
 static const MotorConfig motor_config[] = {
-    {8U, 8.0f},
-    {1U, 8.0f}
+    {8U, 8.0f, 0U}, /* 节点8：FDCAN1 */
+    {1U, 8.0f, 1U}  /* 节点1：FDCAN2 */
 };
 #define MOTOR_COUNT (sizeof(motor_config) / sizeof(motor_config[0]))
 
 typedef struct
 {
-    Motor_t motor;                 /* 驱动器反馈及软件零点 */
-    float gear_ratio;              /* 每台电机独立的减速比 */
-    uint8_t position_requested;    /* 本节点的位置模式请求 */
+    Motor_t motor;
+    float gear_ratio;
+    uint8_t position_requested;
+    uint8_t bus_index; /* 本电机所在总线，收帧时用它校验来源 */
+
+    /* 指向本电机使用的CAN控制器，所有发送都使用它 */
+    FDCAN_HandleTypeDef *can;
 } MotorSlot;
 
 static MotorSlot motors[MOTOR_COUNT];
-static FDCAN_HandleTypeDef *test_can;
+/* 保存两条总线，用于初始化和轮流接收 */
+static FDCAN_HandleTypeDef *can_buses[CAN_BUS_COUNT];
+
+/* 诊断计数：用来区分“总线上根本没有帧”和“有帧但节点号对不上”。
+ * 这两种情况在STATE输出里都表现为OFFLINE，只有这里能分开。
+ */
+static uint32_t bus_rx_count[CAN_BUS_COUNT];
+static uint32_t bus_rx_dropped[CAN_BUS_COUNT];
+static uint32_t bus_last_unknown_id[CAN_BUS_COUNT];
+
 static UART_HandleTypeDef *test_uart;
 static uint32_t print_tick;
 static size_t print_index;
@@ -55,12 +73,18 @@ static void UART_Print(const char *text)
 }
 
 
-/* 查找失败返回NULL，绝不能把未知ID默认为第一台电机。 */
-static MotorSlot *FindMotor(uint8_t node_id)
+/* 查找失败返回NULL，绝不能把未知ID默认为第一台电机。
+ * bus_index传入ANY_BUS_INDEX时只比节点号（串口指令）；
+ * 传入具体总线时要求两者同时匹配，避免另一条总线上的同号节点覆盖本机记录。
+ */
+static MotorSlot *FindMotor(uint8_t node_id, uint8_t bus_index)
 {
     for (size_t i = 0U; i < MOTOR_COUNT; i++)
     {
-        if (motors[i].motor.node_id == node_id) return &motors[i];
+        if (motors[i].motor.node_id != node_id) continue;
+        if (bus_index != ANY_BUS_INDEX &&
+            motors[i].bus_index != bus_index) continue;
+        return &motors[i];
     }
     return NULL;
 }
@@ -126,7 +150,7 @@ static void StartPositionHold(MotorSlot *slot)
 
     /* 设置较低的轨迹速度及加减速度，单位以电机轴为准 */
     status = Motor_SetTrajectoryLimits(
-        test_can, slot->motor.node_id, 0.5f, 1.0f, 1.0f);
+        slot->can, slot->motor.node_id, 0.5f, 1.0f, 1.0f);
     if (status != HAL_OK)
     {
         Motor_Print(slot, "TRAJECTORY TX FAIL\r\n");
@@ -135,7 +159,7 @@ static void StartPositionHold(MotorSlot *slot)
     HAL_Delay(20);
 
     /* 选择驱动器位置控制＋梯形轨迹 */
-    status = Motor_SetPositionMode(test_can, slot->motor.node_id);
+    status = Motor_SetPositionMode(slot->can, slot->motor.node_id);
     if (status != HAL_OK)
     {
         Motor_Print(slot, "POSITION MODE TX FAIL\r\n");
@@ -145,7 +169,7 @@ static void StartPositionHold(MotorSlot *slot)
 
     /* 先写入当前位置作为目标，此时驱动器仍处于IDLE */
     status = Motor_SetPosition(
-        test_can, slot->motor.node_id, hold_position);
+        slot->can, slot->motor.node_id, hold_position);
     if (status != HAL_OK)
     {
         Motor_Print(slot, "POSITION TARGET TX FAIL\r\n");
@@ -155,7 +179,7 @@ static void StartPositionHold(MotorSlot *slot)
 
     /* 最后请求闭环，使电机保持刚才的位置 */
     status = Motor_SetAxisState(
-        test_can, slot->motor.node_id, STW_STATE_CLOSED_LOOP);
+        slot->can, slot->motor.node_id, STW_STATE_CLOSED_LOOP);
     if (status != HAL_OK)
     {
         Motor_Print(slot, "CLOSED LOOP TX FAIL\r\n");
@@ -257,7 +281,7 @@ static void MoveToAngle(MotorSlot *slot, float angle_deg)
 
     /* 检查通过后，才实际发送CAN位置命令 */
     if (Motor_SetPosition(
-            test_can, slot->motor.node_id, target_rev) != HAL_OK)
+            slot->can, slot->motor.node_id, target_rev) != HAL_OK)
     {
         Motor_Print(slot, "POSITION TARGET TX FAIL\r\n");
         return;
@@ -287,7 +311,7 @@ static void HandleCommand(MotorSlot *slot, uint8_t command)
                 Motor_Print(slot, "SEND X BEFORE S/R\r\n");
                 break;
             }
-            if (Motor_Start(test_can, &slot->motor, TEST_SPEED_REV_S) == HAL_OK)
+            if (Motor_Start(slot->can, &slot->motor, TEST_SPEED_REV_S) == HAL_OK)
                 Motor_Print(slot, "MOTOR FORWARD\r\n");
             else Motor_Print(slot, "MOTOR TX FAIL\r\n");
             break;
@@ -298,7 +322,7 @@ static void HandleCommand(MotorSlot *slot, uint8_t command)
                 Motor_Print(slot, "SEND X BEFORE S/R\r\n");
                 break;
             }
-            if (Motor_Start(test_can, &slot->motor, -TEST_SPEED_REV_S) == HAL_OK)
+            if (Motor_Start(slot->can, &slot->motor, -TEST_SPEED_REV_S) == HAL_OK)
                 Motor_Print(slot, "MOTOR REVERSE\r\n");
             else Motor_Print(slot, "MOTOR TX FAIL\r\n");
             break;
@@ -307,7 +331,7 @@ static void HandleCommand(MotorSlot *slot, uint8_t command)
              * 位置模式下仅发送“零速度”并不能取消位置目标。
              */
             if (Motor_SetAxisState(
-                    test_can, slot->motor.node_id,
+                    slot->can, slot->motor.node_id,
                     STW_STATE_IDLE) == HAL_OK)
             {
                 slot->motor.run_requested = 0U;
@@ -390,6 +414,60 @@ static void PrintStatus(MotorSlot *slot)
     Motor_Print(slot, text);
 }
 
+/* 只读总线诊断：报告每条总线的收帧情况和FDCAN协议状态。
+ * 不发送任何CAN帧，不改变电机状态，只读寄存器。
+ *
+ * 判读方法：
+ *   rx=0 dropped=0 且不在busoff   → 总线上没有帧，查收发器供电和接线
+ *   dropped>0                     → 帧在进来，但节点号不是配置值，看unk_id
+ *   lasterr=位/填充/CRC错误, rec>0 → 收到乱码，查波特率和接线
+ *   tec>=128 或 busoff=1          → 发送没人应答，总线上只有自己
+ */
+static void PrintCanDiag(void)
+{
+    char text[160];
+
+    for (uint8_t bus = 0U; bus < CAN_BUS_COUNT; bus++)
+    {
+        if (can_buses[bus] == NULL)
+        {
+            snprintf(text, sizeof(text), "CAN%u NOT STARTED\r\n",
+                     (unsigned int)(bus + 1U));
+            UART_Print(text);
+            continue;
+        }
+
+        FDCAN_ProtocolStatusTypeDef proto = {0};
+        FDCAN_ErrorCountersTypeDef err = {0};
+        uint32_t fifo = HAL_FDCAN_GetRxFifoFillLevel(
+            can_buses[bus], FDCAN_RX_FIFO0);
+
+        if (HAL_FDCAN_GetProtocolStatus(can_buses[bus], &proto) != HAL_OK ||
+            HAL_FDCAN_GetErrorCounters(can_buses[bus], &err) != HAL_OK)
+        {
+            snprintf(text, sizeof(text), "CAN%u STATUS READ FAIL\r\n",
+                     (unsigned int)(bus + 1U));
+            UART_Print(text);
+            continue;
+        }
+
+        snprintf(text, sizeof(text),
+                 "CAN%u rx=%lu dropped=%lu unk_id=%lu fifo=%lu "
+                 "tec=%lu rec=%lu busoff=%lu passive=%lu lasterr=%lu\r\n",
+                 (unsigned int)(bus + 1U),
+                 (unsigned long)bus_rx_count[bus],
+                 (unsigned long)bus_rx_dropped[bus],
+                 (unsigned long)bus_last_unknown_id[bus],
+                 (unsigned long)fifo,
+                 (unsigned long)err.TxErrorCnt,
+                 (unsigned long)err.RxErrorCnt,
+                 (unsigned long)proto.BusOff,
+                 (unsigned long)proto.ErrorPassive,
+                 (unsigned long)proto.LastErrorCode);
+        UART_Print(text);
+    }
+}
+
 /* 解析ID后将cursor移动到剩余参数；完整检查防止误选电机。 */
 static MotorSlot *ParseMotor(char **cursor)
 {
@@ -404,7 +482,7 @@ static MotorSlot *ParseMotor(char **cursor)
     }
     while (isspace((unsigned char)*end)) end++;
     *cursor = end;
-    MotorSlot *slot = FindMotor((uint8_t)id);
+    MotorSlot *slot = FindMotor((uint8_t)id, ANY_BUS_INDEX);
     if (slot == NULL) UART_Print("NODE NOT CONFIGURED\r\n");
     return slot;
 }
@@ -464,7 +542,7 @@ static void HandleGroup(char *args)
             return;
         }
 
-        MotorSlot *slot = FindMotor((uint8_t)id);
+        MotorSlot *slot = FindMotor((uint8_t)id, ANY_BUS_INDEX);
         if (slot == NULL)
         {
             UART_Print("GROUP NODE NOT CONFIGURED\r\n");
@@ -509,6 +587,7 @@ static void HandleGroup(char *args)
     }
 
     /* 第三部分：依次发送。
+     * 目标可能分布在不同总线上，必须用各电机自己的句柄发送。
      * CAN发送不是原子操作：中途失败时，之前的帧无法撤回。
      * 发送过程中不打印成功信息，减少两帧之间的串口延时。
      */
@@ -517,7 +596,7 @@ static void HandleGroup(char *args)
     for (size_t i = 0U; i < count; i++)
     {
         if (Motor_SetPosition(
-                test_can,
+                targets[i].slot->can,
                 targets[i].slot->motor.node_id,
                 targets[i].target_rev) != HAL_OK)
         {
@@ -579,6 +658,12 @@ static void HandleLine(char *line)
         for (size_t i = 0U; i < MOTOR_COUNT; i++) PrintStatus(&motors[i]);
         return;
     }
+    /* 总线诊断：只读，不带参数 */
+    if (strcmp(line, "CAN") == 0 && *args == '\0')
+    {
+        PrintCanDiag();
+        return;
+    }
     /* 此时line是命令名，args是后面的参数文字 */
     if (strcmp(line, "GROUP") == 0)
     {
@@ -595,7 +680,8 @@ static void HandleLine(char *line)
     }
 
     MotorSlot *slot;
-    if (is_single && *args == '\0') slot = FindMotor(DEFAULT_NODE_ID);
+    if (is_single && *args == '\0')
+        slot = FindMotor(DEFAULT_NODE_ID, ANY_BUS_INDEX);
     else slot = ParseMotor(&args);
     if (slot == NULL) return;
 
@@ -659,58 +745,95 @@ static void ProcessUartByte(uint8_t byte)
 
     uart_line[uart_line_length++] = (char)byte;
 }
-HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can, UART_HandleTypeDef *uart)
+HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can1,
+                                 FDCAN_HandleTypeDef *can2,
+                                 UART_HandleTypeDef *uart)
 {
-    if (can == NULL || uart == NULL) return HAL_ERROR;
-    test_can = NULL;
+    if (can1 == NULL || can2 == NULL || uart == NULL) return HAL_ERROR;
+
+    /* 先清空就绪标记：两条总线都启动成功前，MotorTest_Process不运行 */
+    can_buses[0] = NULL;
+    can_buses[1] = NULL;
     test_uart = NULL;
-    HAL_StatusTypeDef status = BSP_CAN_Start(can);
-    if (status != HAL_OK) return status;
-    test_can = can;
+
+    if (BSP_CAN_Start(can1) != HAL_OK) return HAL_ERROR;
+    if (BSP_CAN_Start(can2) != HAL_OK) return HAL_ERROR;
+
+    can_buses[0] = can1;
+    can_buses[1] = can2;
     test_uart = uart;
+
     /* 上电清空各节点记录，软件零点必须分别重新设置。 */
     memset(motors, 0, sizeof(motors));
     for (size_t i = 0U; i < MOTOR_COUNT; i++)
     {
         motors[i].motor.node_id = motor_config[i].node_id;
         motors[i].gear_ratio = motor_config[i].gear_ratio;
+        motors[i].bus_index = motor_config[i].bus_index;
+        /* 每台电机绑定自己的总线，后续发送全部使用这个句柄 */
+        motors[i].can = can_buses[motor_config[i].bus_index];
     }
     uart_line_length = 0U;
     uart_line_overflow = 0U;
     print_index = 0U;
     print_tick = 0U;
+    memset(bus_rx_count, 0, sizeof(bus_rx_count));
+    memset(bus_rx_dropped, 0, sizeof(bus_rx_dropped));
+    memset(bus_last_unknown_id, 0, sizeof(bus_last_unknown_id));
     UART_Print("CAN LISTENING\r\n");
     UART_Print(
     "COMMANDS: S=FORWARD R=REVERSE X=IDLE Z=ZERO P=HOLD "
     "+=10deg -=-10deg 0=ZERO TARGET (DEFAULT ID=8)\r\n");
-    UART_Print("NODES: 8,1; P/Z/X/S/R <ID>; POS <ID> <DEG>; STATUS <ID>/ALL\r\n");
+    UART_Print("NODES: 8=FDCAN1 1=FDCAN2; P/Z/X/S/R <ID>; POS <ID> <DEG>; STATUS <ID>/ALL\r\n");
     UART_Print("STOP ALL = REQUEST IDLE FOR ALL CONFIGURED MOTORS\r\n");
     UART_Print("GROUP EXAMPLE: GROUP 8:5 1:-5\r\n");
+    UART_Print("CAN = BUS DIAGNOSTICS (READ ONLY)\r\n");
     return HAL_OK;
 }
 
 /* CAN ID高位携带节点地址，收到谁的帧就只更新谁的记录。
- * 每次最多取16帧，及时排空积压，同时避免无限占用主循环。
+ * 节点号必须和总线同时匹配，否则另一条总线上的同号节点会污染本机记录。
+ * 两条总线都要收：每条每次最多取16帧，及时排空积压，
+ * 同时避免单条总线长时间占满主循环。
+ * 两条总线的心跳都会翻转LED，因此LED只表示“CAN上有活动”。
  */
 static void ReceiveMotorFrames(void)
 {
-    for (uint8_t i = 0U; i < 16U; i++)
+    for (uint8_t bus = 0U; bus < CAN_BUS_COUNT; bus++)
     {
-        BSP_CAN_Frame frame;
-        HAL_StatusTypeDef status = BSP_CAN_Receive(test_can, &frame);
-        if (status == HAL_BUSY) break;
-        if (status != HAL_OK) continue;
-        MotorSlot *slot = FindMotor((uint8_t)(frame.id >> 5U));
-        if (slot == NULL) continue;
-        STW_RxResult result = Motor_ParseFrame(&slot->motor, &frame, HAL_GetTick());
-        if (result == STW_RX_HEARTBEAT)
-            HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
+        if (can_buses[bus] == NULL) continue;
+
+        for (uint8_t i = 0U; i < 16U; i++)
+        {
+            BSP_CAN_Frame frame;
+            HAL_StatusTypeDef status =
+                BSP_CAN_Receive(can_buses[bus], &frame);
+            if (status == HAL_BUSY) break;
+            if (status != HAL_OK) continue;
+            bus_rx_count[bus]++;
+
+            MotorSlot *slot = FindMotor((uint8_t)(frame.id >> 5U), bus);
+            if (slot == NULL)
+            {
+                /* 帧确实进来了，只是节点号没有配置：记录下来供CAN命令显示，
+                 * 否则这里静默丢弃，串口上完全看不出区别。
+                 */
+                bus_rx_dropped[bus]++;
+                bus_last_unknown_id[bus] = frame.id >> 5U;
+                continue;
+            }
+            STW_RxResult result =
+                Motor_ParseFrame(&slot->motor, &frame, HAL_GetTick());
+            if (result == STW_RX_HEARTBEAT)
+                HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
+        }
     }
 }
 
 void MotorTest_Process(void)
 {
-    if (test_can == NULL || test_uart == NULL) return;
+    /* 两条总线都启动成功、并绑定好串口之后才允许运行 */
+    if (can_buses[0] == NULL || test_uart == NULL) return;
     /* 先处理反馈，尽量用最新状态检查串口命令。 */
     ReceiveMotorFrames();
     for (uint8_t i = 0U; i < 32U; i++)

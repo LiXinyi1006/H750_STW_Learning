@@ -83,9 +83,51 @@ HAL_StatusTypeDef Motor_SetPosition(
     return SendCommand(
         can, node_id, STW_CMD_SET_POSITION, data, 8U);
 }
+/* 只发送速度限制，不调用HAL_Delay */
+HAL_StatusTypeDef Motor_SetTrajectoryVelocity(
+    FDCAN_HandleTypeDef *can,
+    uint8_t node_id,
+    float velocity)
+{
+    if (!isfinite(velocity) || velocity <= 0.0f)
+    {
+        return HAL_ERROR;
+    }
 
+    uint8_t data[4];
+    memcpy(data, &velocity, sizeof(velocity));
+
+    return SendCommand(
+        can, node_id, STW_CMD_SET_TRAJ_VEL, data, 4U);
+}
+
+/* 只发送加减速度限制，不调用HAL_Delay */
+HAL_StatusTypeDef Motor_SetTrajectoryAcceleration(
+    FDCAN_HandleTypeDef *can,
+    uint8_t node_id,
+    float accel,
+    float decel)
+{
+    if (!isfinite(accel) || accel <= 0.0f ||
+        !isfinite(decel) || decel <= 0.0f)
+    {
+        return HAL_ERROR;
+    }
+
+    uint8_t data[8];
+
+    /* 前4字节为加速度，后4字节为减速度 */
+    memcpy(&data[0], &accel, sizeof(accel));
+    memcpy(&data[4], &decel, sizeof(decel));
+
+    return SendCommand(
+        can, node_id, STW_CMD_SET_TRAJ_ACCEL, data, 8U);
+}
 /* 设置驱动器内部的梯形轨迹参数。
  * 这里只设置参数，不进入闭环，也不发送运动目标。
+ */
+/* 旧接口暂时保留，保证当前启动流程仍能使用。
+ * 新的分步启动流程将直接调用上面的两个单帧接口。
  */
 HAL_StatusTypeDef Motor_SetTrajectoryLimits(
     FDCAN_HandleTypeDef *can,
@@ -94,7 +136,9 @@ HAL_StatusTypeDef Motor_SetTrajectoryLimits(
     float accel,
     float decel)
 {
-    /* 速度、加速度和减速度限制必须是有限的正数 */
+    /* 这里必须先整体校验，不能只依赖下面两个接口各自的校验：
+     * 否则速度帧已经发出去之后，才发现加速度或减速度非法。
+     */
     if (!isfinite(velocity) || velocity <= 0.0f ||
         !isfinite(accel) || accel <= 0.0f ||
         !isfinite(decel) || decel <= 0.0f)
@@ -102,32 +146,19 @@ HAL_StatusTypeDef Motor_SetTrajectoryLimits(
         return HAL_ERROR;
     }
 
-    uint8_t data[8] = {0};
-    HAL_StatusTypeDef status;
+    HAL_StatusTypeDef status =
+        Motor_SetTrajectoryVelocity(can, node_id, velocity);
 
-    /* 第1帧：设置轨迹速度上限，只使用前4字节 */
-    memcpy(&data[0], &velocity, sizeof(velocity));
-
-    status = SendCommand(
-        can, node_id, STW_CMD_SET_TRAJ_VEL, data, 4U);
-
-    /* 第一帧发送入队失败，就把错误返回给调用者 */
     if (status != HAL_OK)
     {
         return status;
     }
 
-    /* 当前单电机测试暂时保留发送间隔。
-     * 后续多电机调度时改为非阻塞流程。
-     */
+    /* 仅旧接口保留等待，下一步应用层将不再调用它 */
     HAL_Delay(20);
 
-    /* 第2帧：前4字节是加速度，后4字节是减速度 */
-    memcpy(&data[0], &accel, sizeof(accel));
-    memcpy(&data[4], &decel, sizeof(decel));
-
-    return SendCommand(
-        can, node_id, STW_CMD_SET_TRAJ_ACCEL, data, 8U);
+    return Motor_SetTrajectoryAcceleration(
+        can, node_id, accel, decel);
 }
 
 HAL_StatusTypeDef Motor_Start(FDCAN_HandleTypeDef *can, Motor_t *motor, float velocity)

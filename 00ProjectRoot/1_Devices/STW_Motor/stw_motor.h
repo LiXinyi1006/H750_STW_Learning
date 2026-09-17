@@ -78,4 +78,22 @@ HAL_StatusTypeDef Motor_SetTrajectoryLimits(
 HAL_StatusTypeDef Motor_Stop(FDCAN_HandleTypeDef *can, Motor_t *motor);
 STW_RxResult Motor_ParseFrame(Motor_t *motor, const BSP_CAN_Frame *frame, uint32_t now);
 
+/* 以下接口每次只发送一帧，不主动等待。
+ * 帧与帧之间的时序由应用层负责。
+ */
+
+/* 轨迹速度上限，单位：电机轴转/秒 */
+HAL_StatusTypeDef Motor_SetTrajectoryVelocity(
+    FDCAN_HandleTypeDef *can,
+    uint8_t node_id,
+    float velocity);
+
+/* 加减速度上限，单位：电机轴转/秒² */
+HAL_StatusTypeDef Motor_SetTrajectoryAcceleration(
+    FDCAN_HandleTypeDef *can,
+    uint8_t node_id,
+    float accel,
+    float decel);
+
+
 #endif
