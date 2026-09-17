@@ -35,6 +35,101 @@ HAL_StatusTypeDef Motor_SetVelocity(FDCAN_HandleTypeDef *can, uint8_t node_id, f
     return SendCommand(can, node_id, STW_CMD_SET_VELOCITY, data, 8U);
 }
 
+/* 选择位置控制模式。
+ * 驱动器内部完成位置闭环，STM32不需要在这里编写PID。
+ */
+HAL_StatusTypeDef Motor_SetPositionMode(
+    FDCAN_HandleTypeDef *can,
+    uint8_t node_id)
+{
+    uint8_t data[8] = {0};
+
+    uint32_t control_mode = 3U; /* 3：位置控制 */
+    uint32_t input_mode = 5U;   /* 5：梯形轨迹输入 */
+
+    /* 前4字节放控制模式，后4字节放输入模式。
+     * STM32使用小端格式，与该协议要求一致。
+     */
+    memcpy(&data[0], &control_mode, sizeof(control_mode));
+    memcpy(&data[4], &input_mode, sizeof(input_mode));
+
+    return SendCommand(
+        can, node_id, STW_CMD_SET_MODE, data, 8U);
+}
+
+/* 发送位置目标。
+ * 注意：position_rev是电机轴绝对转数，不是输出轴角度。
+ */
+HAL_StatusTypeDef Motor_SetPosition(
+    FDCAN_HandleTypeDef *can,
+    uint8_t node_id,
+    float position_rev)
+{
+    /* 拒绝NaN或无穷大等无效数值 */
+    if (!isfinite(position_rev))
+    {
+        return HAL_ERROR;
+    }
+
+    uint8_t data[8] = {0};
+
+    /* 字节0~3：float类型的位置目标。
+     * 字节4~5：int16类型的速度前馈，暂时为0。
+     * 字节6~7：int16类型的力矩前馈，暂时为0。
+     * 注意：后4字节不是一个float。
+     */
+    memcpy(&data[0], &position_rev, sizeof(position_rev));
+
+    return SendCommand(
+        can, node_id, STW_CMD_SET_POSITION, data, 8U);
+}
+
+/* 设置驱动器内部的梯形轨迹参数。
+ * 这里只设置参数，不进入闭环，也不发送运动目标。
+ */
+HAL_StatusTypeDef Motor_SetTrajectoryLimits(
+    FDCAN_HandleTypeDef *can,
+    uint8_t node_id,
+    float velocity,
+    float accel,
+    float decel)
+{
+    /* 速度、加速度和减速度限制必须是有限的正数 */
+    if (!isfinite(velocity) || velocity <= 0.0f ||
+        !isfinite(accel) || accel <= 0.0f ||
+        !isfinite(decel) || decel <= 0.0f)
+    {
+        return HAL_ERROR;
+    }
+
+    uint8_t data[8] = {0};
+    HAL_StatusTypeDef status;
+
+    /* 第1帧：设置轨迹速度上限，只使用前4字节 */
+    memcpy(&data[0], &velocity, sizeof(velocity));
+
+    status = SendCommand(
+        can, node_id, STW_CMD_SET_TRAJ_VEL, data, 4U);
+
+    /* 第一帧发送入队失败，就把错误返回给调用者 */
+    if (status != HAL_OK)
+    {
+        return status;
+    }
+
+    /* 当前单电机测试暂时保留发送间隔。
+     * 后续多电机调度时改为非阻塞流程。
+     */
+    HAL_Delay(20);
+
+    /* 第2帧：前4字节是加速度，后4字节是减速度 */
+    memcpy(&data[0], &accel, sizeof(accel));
+    memcpy(&data[4], &decel, sizeof(decel));
+
+    return SendCommand(
+        can, node_id, STW_CMD_SET_TRAJ_ACCEL, data, 8U);
+}
+
 HAL_StatusTypeDef Motor_Start(FDCAN_HandleTypeDef *can, Motor_t *motor, float velocity)
 {
     if (can == NULL || motor == NULL || !isfinite(velocity)) return HAL_ERROR;

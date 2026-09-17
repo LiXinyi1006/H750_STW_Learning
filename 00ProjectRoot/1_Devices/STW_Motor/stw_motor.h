@@ -14,6 +14,13 @@
 #define STW_CMD_CLEAR_ERRORS       0x18U
 #define STW_STATE_IDLE             1U
 #define STW_STATE_CLOSED_LOOP      8U
+/* 设置位置目标，位置单位为电机轴转数 */
+#define STW_CMD_SET_POSITION      0x0CU
+
+/* 梯形轨迹的速度和加减速度限制 */
+#define STW_CMD_SET_TRAJ_VEL       0x11U
+#define STW_CMD_SET_TRAJ_ACCEL     0x12U
+
 
 typedef struct
 {
@@ -46,6 +53,28 @@ HAL_StatusTypeDef Motor_SetVelocity(FDCAN_HandleTypeDef *can, uint8_t node_id, f
 /* 暂时保留已验证的阻塞启停流程；多电机调度阶段再改为非阻塞状态机。
  * 返回值表示发送入队结果，不能代替心跳确认。 */
 HAL_StatusTypeDef Motor_Start(FDCAN_HandleTypeDef *can, Motor_t *motor, float velocity);
+/* 选择驱动器自带的位置控制和梯形轨迹模式 */
+HAL_StatusTypeDef Motor_SetPositionMode(
+    FDCAN_HandleTypeDef *can,
+    uint8_t node_id);
+
+/* 发送电机轴的绝对位置目标，单位：转 */
+HAL_StatusTypeDef Motor_SetPosition(
+    FDCAN_HandleTypeDef *can,
+    uint8_t node_id,
+    float position_rev);
+
+/* 设置位置运动的轨迹限制。
+ * 单位均以电机轴为准：
+ * velocity：转/秒；accel、decel：转/秒²。
+ */
+HAL_StatusTypeDef Motor_SetTrajectoryLimits(
+    FDCAN_HandleTypeDef *can,
+    uint8_t node_id,
+    float velocity,
+    float accel,
+    float decel);
+
 HAL_StatusTypeDef Motor_Stop(FDCAN_HandleTypeDef *can, Motor_t *motor);
 STW_RxResult Motor_ParseFrame(Motor_t *motor, const BSP_CAN_Frame *frame, uint32_t now);
 
