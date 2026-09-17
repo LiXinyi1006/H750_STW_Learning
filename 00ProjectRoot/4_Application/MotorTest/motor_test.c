@@ -4,6 +4,9 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h> /* strtol、strtof：把文字转换为数字 */
+#include <ctype.h>  /* isspace：判断空格和换行等字符 */
+#include <errno.h>  /* 检查数字转换是否超出范围 */
 
 #define TEST_NODE_ID          8U
 #define TEST_SPEED_REV_S      3.0f
@@ -15,6 +18,12 @@ static Motor_t motor8 = {.node_id = TEST_NODE_ID};
 static FDCAN_HandleTypeDef *test_can;
 static UART_HandleTypeDef *test_uart;
 static uint32_t print_tick;
+/* 串口逐字节到达，先存满一行，再解释指令 */
+static char uart_line[64];
+static uint8_t uart_line_length = 0U;
+
+/* 指令过长时，丢弃整行，避免执行被截断的命令 */
+static uint8_t uart_line_overflow = 0U;
 /* 记录软件已发出位置模式启动请求。
  * 真实闭环状态仍要看心跳中的axis_state。
  */
@@ -260,7 +269,135 @@ static void HandleCommand(uint8_t command)
             break;
     }
 }
+/* 解释一行串口文字。
+ * 保留原来的单字符命令，同时增加POS指令。
+ */
+static void HandleLine(char *line)
+{
+    /* 跳过行首空白 */
+    while (isspace((unsigned char)*line))
+    {
+        line++;
+    }
 
+    /* 去掉行尾空白 */
+    size_t length = strlen(line);
+    while (length > 0U &&
+           isspace((unsigned char)line[length - 1U]))
+    {
+        line[--length] = '\0';
+    }
+
+    /* 空行不处理 */
+    if (length == 0U)
+    {
+        return;
+    }
+
+    /* 单字符指令仍交给已经验证的处理函数 */
+    if (length == 1U)
+    {
+        HandleCommand((uint8_t)line[0]);
+        return;
+    }
+
+    /* 多字符命令目前只接受大写POS，后面必须有空白 */
+    if (strncmp(line, "POS", 3U) != 0 ||
+        !isspace((unsigned char)line[3]))
+    {
+        UART_Print("UNKNOWN COMMAND\r\n");
+        return;
+    }
+
+    char *cursor = line + 3;
+    char *end;
+
+    /* 解析节点编号，例如把文字"8"转换成整数8 */
+    errno = 0;
+    long node_id = strtol(cursor, &end, 10);
+
+    if (end == cursor || errno != 0 ||
+        node_id < 0 || node_id > 63 ||
+        !isspace((unsigned char)*end))
+    {
+        UART_Print("FORMAT: POS 8 5\r\n");
+        return;
+    }
+
+    cursor = end;
+
+    /* 解析角度，允许小数和负数，例如-5.5 */
+    errno = 0;
+    float angle_deg = strtof(cursor, &end);
+
+    if (end == cursor || errno != 0 || !isfinite(angle_deg))
+    {
+        UART_Print("INVALID ANGLE\r\n");
+        return;
+    }
+
+    /* 角度后只允许空白，不接受多余参数 */
+    while (isspace((unsigned char)*end))
+    {
+        end++;
+    }
+
+    if (*end != '\0')
+    {
+        UART_Print("FORMAT: POS 8 5\r\n");
+        return;
+    }
+
+    /* 当前只管理节点8，不能把其他节点的命令误发给它 */
+    if (node_id != motor8.node_id)
+    {
+        UART_Print("NODE NOT CONFIGURED\r\n");
+        return;
+    }
+
+    /* 复用已经验证的角度控制函数：
+     * 它会检查零点、模式、反馈和±10°目标范围。
+     */
+    MoveToAngle(angle_deg);
+}
+
+/* 接收字符，遇到回车或换行才执行整行命令 */
+static void ProcessUartByte(uint8_t byte)
+{
+    if (byte == '\r' || byte == '\n')
+    {
+        if (uart_line_overflow != 0U)
+        {
+            UART_Print("COMMAND TOO LONG\r\n");
+        }
+        else if (uart_line_length > 0U)
+        {
+            /* C语言字符串必须以'\0'结束 */
+            uart_line[uart_line_length] = '\0';
+            HandleLine(uart_line);
+        }
+
+        /* 为下一行命令重新准备缓冲区 */
+        uart_line_length = 0U;
+        uart_line_overflow = 0U;
+        return;
+    }
+
+    /* 本行已经过长，后续字符一直丢弃到换行 */
+    if (uart_line_overflow != 0U)
+    {
+        return;
+    }
+
+    /* 留一个字节给字符串结束符'\0' */
+    if (uart_line_length >= sizeof(uart_line) - 1U)
+    {
+        uart_line_overflow = 1U;
+        return;
+    }
+
+    uart_line[uart_line_length++] = (char)byte;
+}
 HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can, UART_HandleTypeDef *uart)
 {
     if (can == NULL || uart == NULL) return HAL_ERROR;
@@ -302,9 +439,18 @@ void MotorTest_Process(void)
         UART_Print(text);
     }
 
-    uint8_t command;
-    if (HAL_UART_Receive(test_uart, &command, 1U, 0U) == HAL_OK)
-        HandleCommand(command);
+    /* 每轮最多读取32字节，随后继续处理CAN反馈 */
+for (uint8_t i = 0U; i < 32U; i++)
+{
+    uint8_t byte;
+
+    if (HAL_UART_Receive(test_uart, &byte, 1U, 0U) != HAL_OK)
+    {
+        break; /* 暂时没有字符，立即返回主循环 */
+    }
+
+    ProcessUartByte(byte);
+}
 
     BSP_CAN_Frame frame;
     if (BSP_CAN_Receive(test_can, &frame) == HAL_OK)
