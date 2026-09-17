@@ -172,55 +172,90 @@ static void StartPositionHold(MotorSlot *slot)
 /* 将输出轴目标角度换算成电机轴转数，再交给驱动器执行。
  * 本阶段只允许软件零点附近±10°，方便小范围验证。
  */
-static void MoveToAngle(MotorSlot *slot, float angle_deg)
+/* 只检查并换算目标，不发送CAN，不让电机运动。
+ * 返回1：检查通过，并通过target_rev输出电机轴目标转数。
+ * 返回0：检查失败，已经输出具体原因。
+ */
+static uint8_t PrepareAngleTarget(
+    MotorSlot *slot,
+    float angle_deg,
+    float *target_rev)
 {
     uint32_t now = HAL_GetTick();
 
-    /* 先用Z建立软件零点，目标角度才有明确参考 */
+    if (slot == NULL || target_rev == NULL)
+    {
+        return 0U;
+    }
+
     if (slot->motor.zero_valid == 0U)
     {
         Motor_Print(slot, "SET ZERO FIRST: X THEN Z\r\n");
-        return;
+        return 0U;
     }
 
-    /* 必须先用P进入位置控制 */
     if (slot->position_requested == 0U ||
         slot->motor.run_requested == 0U)
     {
         Motor_Print(slot, "SEND P FIRST\r\n");
-        return;
+        return 0U;
     }
 
-    /* 请求标志不能代替实际状态：检查近期心跳 */
-    if (slot->motor.heartbeat_valid == 0U ||
-        (uint32_t)(now - slot->motor.heartbeat_tick) > 1000U ||
+    if (!MotorOnline(&slot->motor, now) ||
         slot->motor.axis_state != STW_STATE_CLOSED_LOOP ||
         slot->motor.axis_error != 0U)
     {
         Motor_Print(slot, "POSITION CONTROL NOT READY\r\n");
-        return;
+        return 0U;
     }
 
-    /* 没有近期位置反馈，就不下发新的运动目标 */
     if (slot->motor.feedback_valid == 0U ||
         (uint32_t)(now - slot->motor.feedback_tick) > FEEDBACK_TIMEOUT_MS ||
         !isfinite(slot->motor.position_rev))
     {
         Motor_Print(slot, "NO FRESH POSITION\r\n");
-        return;
+        return 0U;
     }
 
-    /* 这里只限制目标范围，不是完整的机械限位保护 */
     if (!isfinite(angle_deg) || fabsf(angle_deg) > 10.0f)
     {
         Motor_Print(slot, "TARGET OUT OF TEST RANGE\r\n");
+        return 0U;
+    }
+
+    /* 零点和减速比也必须有效，才能进行单位换算 */
+    if (!isfinite(slot->motor.zero_position_rev) ||
+        !isfinite(slot->gear_ratio) || slot->gear_ratio <= 0.0f)
+    {
+        Motor_Print(slot, "INVALID MOTOR CONFIG\r\n");
+        return 0U;
+    }
+
+    /* 通过指针，把计算结果写入调用者提供的变量 */
+    *target_rev = slot->motor.zero_position_rev
+                + angle_deg * slot->gear_ratio / 360.0f;
+
+    if (!isfinite(*target_rev))
+    {
+        Motor_Print(slot, "INVALID POSITION TARGET\r\n");
+        return 0U;
+    }
+
+    return 1U;
+}
+
+/* 单电机指令继续使用这个入口，保留原来的行为 */
+static void MoveToAngle(MotorSlot *slot, float angle_deg)
+{
+    float target_rev;
+
+    /* 先检查；失败时立即退出，绝不发送目标 */
+    if (PrepareAngleTarget(slot, angle_deg, &target_rev) == 0U)
+    {
         return;
     }
 
-    /* 输出轴360°对应电机轴8转 */
-    float target_rev =
-        slot->motor.zero_position_rev + angle_deg * slot->gear_ratio / 360.0f;
-
+    /* 检查通过后，才实际发送CAN位置命令 */
     if (Motor_SetPosition(
             test_can, slot->motor.node_id, target_rev) != HAL_OK)
     {
@@ -228,7 +263,6 @@ static void MoveToAngle(MotorSlot *slot, float angle_deg)
         return;
     }
 
-    /* SENT只表示发送入队，是否到位需要观察ANGLE */
     char text[64];
     snprintf(text, sizeof(text),
              "TARGET SENT=%.2f deg\r\n", (double)angle_deg);
@@ -374,6 +408,137 @@ static MotorSlot *ParseMotor(char **cursor)
     if (slot == NULL) UART_Print("NODE NOT CONFIGURED\r\n");
     return slot;
 }
+/* GROUP采用两个阶段：
+ * 第一阶段解析并检查所有目标，不发送CAN。
+ * 第二阶段全部检查通过后，再依次发送。
+ */
+static void HandleGroup(char *args)
+{
+    /* 一条指令中，每台电机最多出现一次 */
+    typedef struct
+    {
+        MotorSlot *slot;
+        float angle_deg;
+        float target_rev;
+    } GroupTarget;
+
+    GroupTarget targets[MOTOR_COUNT];
+    size_t count = 0U;
+    char *cursor = args;
+
+    /* 第一部分：解析ID:角度 */
+    while (1)
+    {
+        while (isspace((unsigned char)*cursor)) cursor++;
+        if (*cursor == '\0') break;
+
+        if (count >= MOTOR_COUNT)
+        {
+            UART_Print("GROUP TOO MANY TARGETS\r\n");
+            return;
+        }
+
+        char *end;
+
+        errno = 0;
+        long id = strtol(cursor, &end, 10);
+
+        /* ID后必须紧跟冒号，例如8:5 */
+        if (end == cursor || errno != 0 ||
+            id < 0 || id > 63 || *end != ':')
+        {
+            UART_Print("FORMAT: GROUP 8:5 1:-5\r\n");
+            return;
+        }
+
+        cursor = end + 1; /* 跳过冒号，开始读取角度 */
+
+        errno = 0;
+        float angle = strtof(cursor, &end);
+
+        /* 一个角度结束后，只允许空白或整行结束 */
+        if (end == cursor || errno != 0 || !isfinite(angle) ||
+            (*end != '\0' && !isspace((unsigned char)*end)))
+        {
+            UART_Print("GROUP INVALID ANGLE\r\n");
+            return;
+        }
+
+        MotorSlot *slot = FindMotor((uint8_t)id);
+        if (slot == NULL)
+        {
+            UART_Print("GROUP NODE NOT CONFIGURED\r\n");
+            return;
+        }
+
+        /* 拒绝同一节点出现两次，避免目标含义不明确 */
+        for (size_t i = 0U; i < count; i++)
+        {
+            if (targets[i].slot == slot)
+            {
+                Motor_Print(slot, "GROUP DUPLICATE NODE\r\n");
+                return;
+            }
+        }
+
+        targets[count].slot = slot;
+        targets[count].angle_deg = angle;
+        count++;
+        cursor = end;
+    }
+
+    if (count == 0U)
+    {
+        UART_Print("FORMAT: GROUP 8:5 1:-5\r\n");
+        return;
+    }
+
+    /* 第二部分：检查整组。
+     * 任意一台不满足条件，本条GROUP就不发送任何目标。
+     */
+    for (size_t i = 0U; i < count; i++)
+    {
+        if (PrepareAngleTarget(
+                targets[i].slot,
+                targets[i].angle_deg,
+                &targets[i].target_rev) == 0U)
+        {
+            UART_Print("GROUP REJECTED: NO TARGET SENT\r\n");
+            return;
+        }
+    }
+
+    /* 第三部分：依次发送。
+     * CAN发送不是原子操作：中途失败时，之前的帧无法撤回。
+     * 发送过程中不打印成功信息，减少两帧之间的串口延时。
+     */
+    size_t sent = 0U;
+
+    for (size_t i = 0U; i < count; i++)
+    {
+        if (Motor_SetPosition(
+                test_can,
+                targets[i].slot->motor.node_id,
+                targets[i].target_rev) != HAL_OK)
+        {
+            Motor_Print(targets[i].slot, "GROUP TARGET TX FAIL\r\n");
+            break; /* 停止发送后续目标，不掩盖部分成功 */
+        }
+
+        sent++;
+    }
+
+    char text[80];
+    snprintf(text, sizeof(text),
+             "GROUP ENQUEUED=%u/%u\r\n",
+             (unsigned int)sent, (unsigned int)count);
+    UART_Print(text);
+
+    if (sent != count)
+    {
+        UART_Print("GROUP INCOMPLETE: CHECK MOTORS; STOP ALL IF NEEDED\r\n");
+    }
+}
 
 /* 支持POS 1 5、P 1、Z 1、X 1等；单字符指令始终控制默认节点8。
  * STATUS 1 / STATUS ALL用于查询，不会使电机运动。
@@ -414,7 +579,12 @@ static void HandleLine(char *line)
         for (size_t i = 0U; i < MOTOR_COUNT; i++) PrintStatus(&motors[i]);
         return;
     }
-
+    /* 此时line是命令名，args是后面的参数文字 */
+    if (strcmp(line, "GROUP") == 0)
+    {
+        HandleGroup(args);
+        return;
+    }
     uint8_t is_pos = strcmp(line, "POS") == 0;
     uint8_t is_status = strcmp(line, "STATUS") == 0;
     uint8_t is_single = strlen(line) == 1U && strchr("SsRrXxZzPp+-0", line[0]) != NULL;
@@ -515,6 +685,7 @@ HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can, UART_HandleTypeDef *u
     "+=10deg -=-10deg 0=ZERO TARGET (DEFAULT ID=8)\r\n");
     UART_Print("NODES: 8,1; P/Z/X/S/R <ID>; POS <ID> <DEG>; STATUS <ID>/ALL\r\n");
     UART_Print("STOP ALL = REQUEST IDLE FOR ALL CONFIGURED MOTORS\r\n");
+    UART_Print("GROUP EXAMPLE: GROUP 8:5 1:-5\r\n");
     return HAL_OK;
 }
 
