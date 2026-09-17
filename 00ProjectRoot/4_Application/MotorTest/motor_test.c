@@ -391,6 +391,24 @@ static void HandleLine(char *line)
     if (*args != '\0') *args++ = '\0';
     while (isspace((unsigned char)*args)) args++;
 
+        /* 全部退出闭环：遍历电机表，逐台复用X指令。
+     * 不把节点编号写死，后续增加电机表项后自动覆盖新节点。
+     */
+    if (strcmp(line, "STOP") == 0 && strcmp(args, "ALL") == 0)
+    {
+        for (size_t i = 0U; i < MOTOR_COUNT; i++)
+        {
+            /* &motors[i]：取第i台电机记录的地址。
+             * HandleCommand会发送IDLE，并输出该节点的发送结果。
+             * 即使某台发送失败，也继续尝试其余电机。
+             */
+            HandleCommand(&motors[i], 'X');
+        }
+
+        /* 发送入队不代表已经停止，真实状态仍需查看心跳 */
+        UART_Print("CHECK STATUS ALL FOR IDLE\r\n");
+        return;
+    }
     if (strcmp(line, "STATUS") == 0 && strcmp(args, "ALL") == 0)
     {
         for (size_t i = 0U; i < MOTOR_COUNT; i++) PrintStatus(&motors[i]);
@@ -496,6 +514,7 @@ HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can, UART_HandleTypeDef *u
     "COMMANDS: S=FORWARD R=REVERSE X=IDLE Z=ZERO P=HOLD "
     "+=10deg -=-10deg 0=ZERO TARGET (DEFAULT ID=8)\r\n");
     UART_Print("NODES: 8,1; P/Z/X/S/R <ID>; POS <ID> <DEG>; STATUS <ID>/ALL\r\n");
+    UART_Print("STOP ALL = REQUEST IDLE FOR ALL CONFIGURED MOTORS\r\n");
     return HAL_OK;
 }
 
