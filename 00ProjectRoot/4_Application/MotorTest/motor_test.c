@@ -1,5 +1,6 @@
 #include "motor_test.h"
 #include "stw_motor.h"
+#include "bsp_uart.h" /* 串口字节由板级中断缓冲区提供 */
 #include "main.h" /* 应用决定LED提示，设备驱动不依赖板载LED */
 #include <math.h>
 #include <stdio.h>
@@ -108,6 +109,11 @@ static uint8_t uart_line_length = 0U;
 
 /* 指令过长时，丢弃整行，避免执行被截断的命令 */
 static uint8_t uart_line_overflow = 0U;
+
+/* 板级缓冲区溢出，本行已经有字节丢失，同样必须丢弃整行：
+ * 否则"POS 8 15"被截断成"POS 8 1"后仍是一条合法指令，会被照常执行。
+ */
+static uint8_t uart_line_lost = 0U;
 static void UART_Print(const char *text)
 {
     HAL_UART_Transmit(test_uart, (uint8_t *)text, (uint16_t)strlen(text), HAL_MAX_DELAY);
@@ -955,6 +961,10 @@ static void ProcessUartByte(uint8_t byte)
         {
             UART_Print("COMMAND TOO LONG\r\n");
         }
+        else if (uart_line_lost != 0U)
+        {
+            UART_Print("RX OVERFLOW: LINE DISCARDED\r\n");
+        }
         else if (uart_line_length > 0U)
         {
             /* C语言字符串必须以'\0'结束 */
@@ -965,11 +975,12 @@ static void ProcessUartByte(uint8_t byte)
         /* 为下一行命令重新准备缓冲区 */
         uart_line_length = 0U;
         uart_line_overflow = 0U;
+        uart_line_lost = 0U;
         return;
     }
 
-    /* 本行已经过长，后续字符一直丢弃到换行 */
-    if (uart_line_overflow != 0U)
+    /* 本行已经作废，后续字符一直丢弃到换行 */
+    if (uart_line_overflow != 0U || uart_line_lost != 0U)
     {
         return;
     }
@@ -1001,6 +1012,12 @@ HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can1,
     can_buses[1] = can2;
     test_uart = uart;
 
+    /* 在打印提示之前就打开中断接收：
+     * 下面几行横幅是阻塞发送，期间到达的指令也必须能进缓冲区。
+     * 启动失败说明串口不会再收到数据，不能在初始化阶段被忽略。
+     */
+    if (BSP_UART_Start(uart) != HAL_OK) return HAL_ERROR;
+
     /* 上电清空各节点记录，软件零点必须分别重新设置。 */
     memset(motors, 0, sizeof(motors));
     for (size_t i = 0U; i < MOTOR_COUNT; i++)
@@ -1013,6 +1030,7 @@ HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can1,
     }
     uart_line_length = 0U;
     uart_line_overflow = 0U;
+    uart_line_lost = 0U;
     print_index = 0U;
     print_tick = 0U;
     memset(bus_rx_count, 0, sizeof(bus_rx_count));
@@ -1074,10 +1092,20 @@ void MotorTest_Process(void)
     if (can_buses[0] == NULL || test_uart == NULL) return;
     /* 先处理反馈，尽量用最新状态检查串口命令。 */
     ReceiveMotorFrames();
+
+    /* 字节由串口中断搬进板级缓冲区，这里只负责取走。
+     * 溢出说明缓冲区满时有字节被丢，正在拼的那一行已经不完整。
+     */
+    if (BSP_UART_TakeOverflow() != 0U)
+    {
+        uart_line_lost = 1U;
+    }
+
+    /* 每次最多取32字节：整屏粘贴时也要让出主循环去收CAN反馈 */
     for (uint8_t i = 0U; i < 32U; i++)
     {
         uint8_t byte;
-        if (HAL_UART_Receive(test_uart, &byte, 1U, 0U) != HAL_OK) break;
+        if (BSP_UART_Read(&byte) == 0U) break;
         ProcessUartByte(byte);
     }
     ReceiveMotorFrames();
