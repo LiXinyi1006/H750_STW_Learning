@@ -50,9 +50,6 @@ typedef enum
 HAL_StatusTypeDef Motor_SetAxisState(FDCAN_HandleTypeDef *can, uint8_t node_id, uint32_t state);
 HAL_StatusTypeDef Motor_SetVelocityMode(FDCAN_HandleTypeDef *can, uint8_t node_id);
 HAL_StatusTypeDef Motor_SetVelocity(FDCAN_HandleTypeDef *can, uint8_t node_id, float velocity);
-/* 暂时保留已验证的阻塞启停流程；多电机调度阶段再改为非阻塞状态机。
- * 返回值表示发送入队结果，不能代替心跳确认。 */
-HAL_StatusTypeDef Motor_Start(FDCAN_HandleTypeDef *can, Motor_t *motor, float velocity);
 /* 选择驱动器自带的位置控制和梯形轨迹模式 */
 HAL_StatusTypeDef Motor_SetPositionMode(
     FDCAN_HandleTypeDef *can,
@@ -64,18 +61,6 @@ HAL_StatusTypeDef Motor_SetPosition(
     uint8_t node_id,
     float position_rev);
 
-/* 设置位置运动的轨迹限制。
- * 单位均以电机轴为准：
- * velocity：转/秒；accel、decel：转/秒²。
- */
-HAL_StatusTypeDef Motor_SetTrajectoryLimits(
-    FDCAN_HandleTypeDef *can,
-    uint8_t node_id,
-    float velocity,
-    float accel,
-    float decel);
-
-HAL_StatusTypeDef Motor_Stop(FDCAN_HandleTypeDef *can, Motor_t *motor);
 STW_RxResult Motor_ParseFrame(Motor_t *motor, const BSP_CAN_Frame *frame, uint32_t now);
 
 /* 以下接口每次只发送一帧，不主动等待。
