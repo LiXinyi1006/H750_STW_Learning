@@ -51,6 +51,22 @@ typedef enum
     POS_START_WAIT_HEARTBEAT  /* 等待心跳确认闭环成功 */
 } PositionStartStep;
 
+/* 速度模式启动步骤。帧的顺序与原来的阻塞版Motor_Start一致，
+ * 只是把HAL_Delay换成主循环按20ms逐步推进。
+ * 与位置启动互斥：任一时刻只有一条流程处于非NONE状态。
+ */
+typedef enum
+{
+    SPEED_START_NONE = 0,        /* 没有速度启动任务 */
+    SPEED_START_CLEAR_ERRORS,    /* 清除驱动器锁存的错误 */
+    SPEED_START_IDLE,            /* 先回到IDLE */
+    SPEED_START_MODE,            /* 切换到速度模式 */
+    SPEED_START_ZERO,            /* 速度给0，不沿用驱动器里的旧值 */
+    SPEED_START_CLOSED_LOOP,     /* 请求进入闭环 */
+    SPEED_START_WAIT_HEARTBEAT,  /* 等新心跳确认闭环 */
+    SPEED_START_SET_VELOCITY     /* 确认闭环后再给目标速度 */
+} SpeedStartStep;
+
 /* 软件停止任务步骤，不是驱动器axis_state */
 typedef enum
 {
@@ -81,6 +97,12 @@ typedef struct
 
     /* 启动时捕获的保持位置，单位：电机轴转数 */
     float start_hold_rev;
+
+    /* 速度启动任务，与位置启动互斥 */
+    SpeedStartStep speed_step;
+    uint32_t speed_step_tick;      /* 最近一次步骤切换的时间，单位ms */
+    uint32_t speed_heartbeat_tick; /* 闭环请求前的心跳时间，用于区分旧反馈 */
+    float speed_target_rev_s;      /* 闭环确认后再发送的目标速度 */
 
         MotorStopStep stop_step;
     uint32_t stop_begin_tick;     /* 整个停止任务开始时间 */
@@ -299,7 +321,11 @@ static uint8_t PrepareAngleTarget(
  */
 static void RequestMotorIdle(MotorSlot *slot)
 {
+    /* 位置和速度两条启动流程都要立即取消：
+     * 不取消的话，已经登记的步骤会在IDLE之后继续把电机重新开起来。
+     */
     slot->start_step = POS_START_NONE;
+    slot->speed_step = SPEED_START_NONE;
 
     if (slot->stop_step != MOTOR_STOP_NONE &&
         slot->stop_step != MOTOR_STOP_FAILED)
@@ -518,6 +544,166 @@ static void ProcessPositionStart(MotorSlot *slot)
     slot->start_step_tick = HAL_GetTick();
 }
 
+/* S/R只登记速度启动任务，不在这里连续发送和等待。 */
+static void StartSpeedRun(MotorSlot *slot, float velocity)
+{
+    /* 位置模式下必须先X退出，速度模式才能接管 */
+    if (slot->position_requested != 0U)
+    {
+        Motor_Print(slot, "SEND X BEFORE S/R\r\n");
+        return;
+    }
+
+    /* 位置或速度启动还没走完时，不允许插入新的启动任务 */
+    if (slot->start_step != POS_START_NONE ||
+        slot->speed_step != SPEED_START_NONE)
+    {
+        Motor_Print(slot, "START PENDING: WAIT READY\r\n");
+        return;
+    }
+
+    /* 有锁存错误时直接给速度不会被执行，先X回到IDLE再重来 */
+    if (slot->motor.axis_error != 0U)
+    {
+        Motor_Print(slot, "AXIS ERROR: SEND X FIRST\r\n");
+        return;
+    }
+
+    /* 已经在速度模式运行：只更新速度，不重走整段启动流程 */
+    if (slot->motor.run_requested != 0U)
+    {
+        if (Motor_SetVelocity(slot->can, slot->motor.node_id,
+                              velocity) == HAL_OK)
+            Motor_Print(slot, "MOTOR SPEED UPDATED\r\n");
+        else
+            Motor_Print(slot, "MOTOR TX FAIL\r\n");
+        return;
+    }
+
+    slot->speed_target_rev_s = velocity;
+    slot->speed_step = SPEED_START_CLEAR_ERRORS;
+    slot->speed_step_tick = HAL_GetTick();
+
+    /* 和位置启动一样，登记时就占用运行流程：
+     * 期间禁止置零或切位置模式，直到确认退出闭环。
+     */
+    slot->motor.run_requested = 1U;
+
+    Motor_Print(slot, "SPEED START SCHEDULED\r\n");
+}
+
+/* 每次调用最多推进一步，不使用HAL_Delay。
+ * 等待闭环确认期间主循环照常处理串口和CAN反馈。
+ */
+static void ProcessSpeedStart(MotorSlot *slot)
+{
+    if (slot->speed_step == SPEED_START_NONE)
+    {
+        return;
+    }
+
+    uint32_t now = HAL_GetTick();
+
+    /* 启动期间失联或出现轴错误，取消任务并尝试退出闭环 */
+    if (!MotorOnline(&slot->motor, now) ||
+        slot->motor.axis_error != 0U)
+    {
+        Motor_Print(slot, "SPEED START ABORTED: HEARTBEAT OR ERROR\r\n");
+        RequestMotorIdle(slot);
+        return;
+    }
+
+    /* 闭环请求发出后等待新心跳确认，而非只看发送返回值 */
+    if (slot->speed_step == SPEED_START_WAIT_HEARTBEAT)
+    {
+        if (slot->motor.heartbeat_tick != slot->speed_heartbeat_tick &&
+            slot->motor.axis_state == STW_STATE_CLOSED_LOOP)
+        {
+            slot->speed_step = SPEED_START_SET_VELOCITY;
+            slot->speed_step_tick = now;
+        }
+        else if ((uint32_t)(now - slot->speed_step_tick) >= 1500U)
+        {
+            Motor_Print(slot, "SPEED START TIMEOUT\r\n");
+            RequestMotorIdle(slot);
+        }
+
+        return;
+    }
+
+    /* 时间未到就返回，主循环仍能接收串口和CAN反馈 */
+    if ((uint32_t)(now - slot->speed_step_tick) < 20U)
+    {
+        return;
+    }
+
+    HAL_StatusTypeDef status = HAL_ERROR;
+    SpeedStartStep next_step = SPEED_START_NONE;
+
+    switch (slot->speed_step)
+    {
+        case SPEED_START_CLEAR_ERRORS:
+            status = Motor_ClearErrors(slot->can, slot->motor.node_id);
+            next_step = SPEED_START_IDLE;
+            break;
+
+        case SPEED_START_IDLE:
+            status = Motor_SetAxisState(
+                slot->can, slot->motor.node_id, STW_STATE_IDLE);
+            next_step = SPEED_START_MODE;
+            break;
+
+        case SPEED_START_MODE:
+            status = Motor_SetVelocityMode(slot->can, slot->motor.node_id);
+            next_step = SPEED_START_ZERO;
+            break;
+
+        case SPEED_START_ZERO:
+            /* 先给零速度，避免重新闭环时沿用驱动器里的旧速度 */
+            status = Motor_SetVelocity(
+                slot->can, slot->motor.node_id, 0.0f);
+            next_step = SPEED_START_CLOSED_LOOP;
+            break;
+
+        case SPEED_START_CLOSED_LOOP:
+            /* 保存此前的心跳时间，后面必须等新的心跳 */
+            slot->speed_heartbeat_tick = slot->motor.heartbeat_tick;
+            status = Motor_SetAxisState(
+                slot->can, slot->motor.node_id, STW_STATE_CLOSED_LOOP);
+            next_step = SPEED_START_WAIT_HEARTBEAT;
+            break;
+
+        case SPEED_START_SET_VELOCITY:
+            status = Motor_SetVelocity(
+                slot->can, slot->motor.node_id, slot->speed_target_rev_s);
+            next_step = SPEED_START_NONE;
+            break;
+
+        default:
+            Motor_Print(slot, "SPEED START ABORTED: INVALID STEP\r\n");
+            RequestMotorIdle(slot);
+            return;
+    }
+
+    if (status != HAL_OK)
+    {
+        Motor_Print(slot, "SPEED START TX FAIL\r\n");
+        RequestMotorIdle(slot);
+        return;
+    }
+
+    /* 本步成功入队，记录下一步及开始等待的时间 */
+    slot->speed_step = next_step;
+    slot->speed_step_tick = HAL_GetTick();
+
+    if (next_step == SPEED_START_NONE)
+    {
+        /* 走到这里才说明驱动器已确认闭环，目标速度也确实发出去了 */
+        Motor_Print(slot, slot->speed_target_rev_s >= 0.0f ?
+                    "MOTOR FORWARD\r\n" : "MOTOR REVERSE\r\n");
+    }
+}
+
 /* 单电机指令继续使用这个入口，保留原来的行为 */
 static void MoveToAngle(MotorSlot *slot, float angle_deg)
 {
@@ -563,26 +749,11 @@ static void HandleCommand(MotorSlot *slot, uint8_t command)
     switch (command)
     {
         case 'S': case 's':
-            /* 位置模式下，先X退出，再切换速度模式 */
-            if (slot->position_requested != 0U)
-            {
-                Motor_Print(slot, "SEND X BEFORE S/R\r\n");
-                break;
-            }
-            if (Motor_Start(slot->can, &slot->motor, TEST_SPEED_REV_S) == HAL_OK)
-                Motor_Print(slot, "MOTOR FORWARD\r\n");
-            else Motor_Print(slot, "MOTOR TX FAIL\r\n");
+            /* 只登记，实际启动由ProcessSpeedStart分步推进 */
+            StartSpeedRun(slot, TEST_SPEED_REV_S);
             break;
         case 'R': case 'r':
-            /* 位置模式下，先X退出，再切换速度模式 */
-            if (slot->position_requested != 0U)
-            {
-                Motor_Print(slot, "SEND X BEFORE S/R\r\n");
-                break;
-            }
-            if (Motor_Start(slot->can, &slot->motor, -TEST_SPEED_REV_S) == HAL_OK)
-                Motor_Print(slot, "MOTOR REVERSE\r\n");
-            else Motor_Print(slot, "MOTOR TX FAIL\r\n");
+            StartSpeedRun(slot, -TEST_SPEED_REV_S);
             break;
         case 'X': case 'x':
             RequestMotorIdle(slot);
@@ -1119,7 +1290,9 @@ void MotorTest_Process(void)
     {
         if (motors[i].stop_step == MOTOR_STOP_NONE)
         {
+            /* 两条启动流程互斥，同时最多只有一条在推进 */
             ProcessPositionStart(&motors[i]);
+            ProcessSpeedStart(&motors[i]);
         }
     }
 

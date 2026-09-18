@@ -82,6 +82,9 @@ STW_RxResult Motor_ParseFrame(Motor_t *motor, const BSP_CAN_Frame *frame, uint32
  * 帧与帧之间的时序由应用层负责。
  */
 
+/* 清除驱动器锁存的错误 */
+HAL_StatusTypeDef Motor_ClearErrors(FDCAN_HandleTypeDef *can, uint8_t node_id);
+
 /* 轨迹速度上限，单位：电机轴转/秒 */
 HAL_StatusTypeDef Motor_SetTrajectoryVelocity(
     FDCAN_HandleTypeDef *can,

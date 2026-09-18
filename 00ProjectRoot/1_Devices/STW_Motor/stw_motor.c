@@ -83,6 +83,14 @@ HAL_StatusTypeDef Motor_SetPosition(
     return SendCommand(
         can, node_id, STW_CMD_SET_POSITION, data, 8U);
 }
+/* 清除驱动器锁存的错误。
+ * 进入闭环前必须先清，否则上次的错误会让驱动器拒绝新的状态请求。
+ */
+HAL_StatusTypeDef Motor_ClearErrors(FDCAN_HandleTypeDef *can, uint8_t node_id)
+{
+    return SendCommand(can, node_id, STW_CMD_CLEAR_ERRORS, NULL, 0U);
+}
+
 /* 只发送速度限制，不调用HAL_Delay */
 HAL_StatusTypeDef Motor_SetTrajectoryVelocity(
     FDCAN_HandleTypeDef *can,
