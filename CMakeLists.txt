@@ -44,11 +44,11 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    # 用户代码分层：板级CAN/串口 -> STW设备驱动 -> 串口测试应用。
+    # 用户代码分层：板级CAN/串口 -> STW设备驱动 -> 电机管理 -> 串口测试应用。
     00ProjectRoot/0_BoardBSP/FDCAN/bsp_can.c
     00ProjectRoot/0_BoardBSP/UART/bsp_uart.c
     00ProjectRoot/1_Devices/STW_Motor/stw_motor.c
-    00ProjectRoot/4_Application/MotorTest/motor_test.c
+    00ProjectRoot/4_Application/MotorManager/motor_manager.c
 )
 
 # Add include paths
@@ -56,8 +56,41 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     00ProjectRoot/0_BoardBSP/FDCAN
     00ProjectRoot/0_BoardBSP/UART
     00ProjectRoot/1_Devices/STW_Motor
-    00ProjectRoot/4_Application/MotorTest
+    00ProjectRoot/4_Application/MotorManager
 )
+
+# 应用入口二选一，默认保持原来的串口测试应用。
+#
+# 打开MOTOR_MANAGER_SELFTEST后，应用入口换成管理层的直接调用自检：
+# 不解析任何串口命令，直接调用MotorManager_* 并比对返回码。
+# 串口命令路径在HandleCommand/HandleGroup里已有一层前置拦截，
+# 那些拦截会先于管理层返回，用串口测不出管理层的守卫是否真的生效。
+#
+# 用法：
+#   cmake -DMOTOR_MANAGER_SELFTEST=ON ...   （或在已有构建目录里改CMakeCache）
+# 打开后编译产物仍是同一个elf，烧录后串口直接输出逐条PASS/FAIL。
+option(MOTOR_MANAGER_SELFTEST
+       "Build the MotorManager direct-call selftest instead of the serial app"
+       OFF)
+
+if(MOTOR_MANAGER_SELFTEST)
+    target_sources(${CMAKE_PROJECT_NAME} PRIVATE
+        00ProjectRoot/4_Application/MotorManagerSelfTest/motor_manager_selftest.c
+    )
+    target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
+        00ProjectRoot/4_Application/MotorManagerSelfTest
+    )
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
+        MOTOR_MANAGER_SELFTEST=1
+    )
+else()
+    target_sources(${CMAKE_PROJECT_NAME} PRIVATE
+        00ProjectRoot/4_Application/MotorTest/motor_test.c
+    )
+    target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
+        00ProjectRoot/4_Application/MotorTest
+    )
+endif()
 
 # Add project symbols (macros)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE

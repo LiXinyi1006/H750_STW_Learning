@@ -28,6 +28,19 @@ HAL_StatusTypeDef BSP_CAN_Send(FDCAN_HandleTypeDef *can, uint32_t id,
 {
     if (can == NULL || id > 0x7FFU || length > 8U ||
         (data == NULL && length != 0U)) return HAL_ERROR;
+
+    /* 外设没启动时发送一定失败，重试也没用，必须与队列满区分开。
+     * 这一条不能省：未启动时TXFQS读回0，下面的空闲数检查会误判成"队列满"。
+     */
+    if (can->State != HAL_FDCAN_STATE_BUSY) return HAL_ERROR;
+
+    /* TX FIFO满时，HAL同样只返回HAL_ERROR，仅多置一个错误位，
+     * 调用方无法区分"等几毫秒重发就能成功"和"真失败"。
+     * 所以发送前先查空闲数：满则返回HAL_BUSY，由上层稍后重试。
+     * 发送只有主循环一个来源，检查与入队之间不会被其他发送者插入。
+     */
+    if (HAL_FDCAN_GetTxFifoFreeLevel(can) == 0U) return HAL_BUSY;
+
     FDCAN_TxHeaderTypeDef header = {0};
     uint8_t payload[8] = {0};
     if (length != 0U) memcpy(payload, data, length);

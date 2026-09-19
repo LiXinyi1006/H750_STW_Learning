@@ -14,6 +14,12 @@ typedef struct
 } BSP_CAN_Frame;
 
 HAL_StatusTypeDef BSP_CAN_Start(FDCAN_HandleTypeDef *can);
+/* 发送一帧，只负责入队，不代表对方已收到或执行。
+ * 三种返回值的含义必须分开处理，上层据此决定重试还是报错：
+ *   HAL_OK    ：已进入TX FIFO
+ *   HAL_BUSY  ：TX FIFO暂时满，本帧没有发出去，稍后重发即可
+ *   HAL_ERROR ：参数非法或外设未启动，重发不会成功
+ */
 HAL_StatusTypeDef BSP_CAN_Send(FDCAN_HandleTypeDef *can, uint32_t id,
                               const uint8_t *data, uint8_t length);
 /* HAL_BUSY表示当前没有报文；HAL_ERROR也用于拒绝不支持的帧格式。 */

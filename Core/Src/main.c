@@ -21,7 +21,11 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#if defined(MOTOR_MANAGER_SELFTEST)
+#include "motor_manager_selftest.h"
+#else
 #include "motor_test.h"
+#endif
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -78,6 +82,8 @@ int main(void)
   /* USER CODE END 1 */
 
   /* MPU Configuration--------------------------------------------------------*/
+
+
   MPU_Config();
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -102,11 +108,21 @@ int main(void)
   MX_FDCAN1_Init();
   MX_FDCAN2_Init();
   /* USER CODE BEGIN 2 */
-  /* 用户应用入口：初始化CAN接收并显示串口指令。 */
+  /* 用户应用入口：初始化CAN接收并显示串口指令。
+   * 打开MOTOR_MANAGER_SELFTEST时换成管理层的直接调用自检，
+   * 它不解析串口命令，只用来验证管理层的守卫本身是否生效。
+   */
+#if defined(MOTOR_MANAGER_SELFTEST)
+  if (MotorManagerSelfTest_Init(&hfdcan1, &hfdcan2, &huart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+#else
   if (MotorTest_Init(&hfdcan1, &hfdcan2, &huart1) != HAL_OK)
   {
     Error_Handler();
   }
+#endif
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -117,7 +133,11 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     /* 硬件初始化保留在main；协议和测试逻辑由分层模块实现。 */
+#if defined(MOTOR_MANAGER_SELFTEST)
+    MotorManagerSelfTest_Process();
+#else
     MotorTest_Process();
+#endif
   }
   /* USER CODE END 3 */
 }
@@ -198,7 +218,7 @@ static void MX_FDCAN1_Init(void)
   hfdcan1.Instance = FDCAN1;
   hfdcan1.Init.FrameFormat = FDCAN_FRAME_CLASSIC;
   hfdcan1.Init.Mode = FDCAN_MODE_NORMAL;
-  hfdcan1.Init.AutoRetransmission = DISABLE;
+  hfdcan1.Init.AutoRetransmission = ENABLE;
   hfdcan1.Init.TransmitPause = DISABLE;
   hfdcan1.Init.ProtocolException = ENABLE;
   hfdcan1.Init.NominalPrescaler = 3;
@@ -251,7 +271,7 @@ static void MX_FDCAN2_Init(void)
   hfdcan2.Instance = FDCAN2;
   hfdcan2.Init.FrameFormat = FDCAN_FRAME_CLASSIC;
   hfdcan2.Init.Mode = FDCAN_MODE_NORMAL;
-  hfdcan2.Init.AutoRetransmission = DISABLE;
+  hfdcan2.Init.AutoRetransmission = ENABLE;
   hfdcan2.Init.TransmitPause = DISABLE;
   hfdcan2.Init.ProtocolException = ENABLE;
   hfdcan2.Init.NominalPrescaler = 3;
