@@ -4,15 +4,11 @@
 #include <math.h>
 #include <string.h>
 
-#define DEFAULT_NODE_ID       8U
 #define HEARTBEAT_TIMEOUT_MS  1000U
 #define FEEDBACK_TIMEOUT_MS   500U
 
 /* 软件认为电机已经停稳的速度阈值，单位：电机轴转/秒 */
 #define MOTOR_STOPPED_REV_S   0.02f
-
-/* 本阶段允许的位置目标范围，单位：度，方便小范围验证 */
-#define TEST_ANGLE_LIMIT_DEG  30.0f
 
 /* 单条总线每轮最多取走的帧数：及时排空积压，
  * 同时避免单条总线长时间占满主循环。 */
@@ -22,27 +18,33 @@
 #define CAN_BUS_COUNT MOTOR_MANAGER_BUS_COUNT
 
 /* 串口指令只给出节点号、不指定总线时使用。
- * 节点号在两条总线上保持全局唯一，所以仍能唯一定位到一台电机。
+ * 节点号在两条总线上保持全局唯一（配置校验会强制这一点），
+ * 所以仍能唯一定位到一台电机。
  */
 #define ANY_BUS_INDEX 0xFFU
 
-typedef struct
-{
-    uint8_t node_id;
-    float gear_ratio;
-    uint8_t bus_index; /* 电机属于哪条CAN总线 */
-} MotorConfig;
+/* 整条启动流程的总超时，从"接受启动请求"那一刻起计时。
+ *
+ * 队列满重试、步骤切换都不刷新它——这正是它存在的理由：
+ * 发送队列持续满时，单步重试每20ms都等得到下一次机会，
+ * 光靠单步门控永远退不出来，只有总计时能兜底。
+ * 闭环确认阶段另有阶段性超时，两者互相独立、同时生效。
+ */
+#define START_TOTAL_TIMEOUT_MS   3000U
 
-/* bus_index必须小于CAN_BUS_COUNT，它是can_buses[]的下标。 */
-static const MotorConfig motor_config[] = {
-    {8U, 8.0f, 0U}, /* 节点8：FDCAN1 */
-    {1U, 8.0f, 1U}  /* 节点1：FDCAN2 */
-};
-#define MOTOR_COUNT (sizeof(motor_config) / sizeof(motor_config[0]))
+/* 闭环确认阶段的阶段性超时，沿用原有取值 */
+#define CLOSED_LOOP_TIMEOUT_MS   1500U
 
-/* 配置表条目数不能超过对外公开的容量上限：应用层按后者给数组定长 */
-_Static_assert(MOTOR_COUNT <= MOTOR_MANAGER_MAX_NODES,
-               "motor_config[] 条目数超过 MOTOR_MANAGER_MAX_NODES，请同步调整头文件");
+/* 整个停止任务的总超时，沿用原有取值 */
+#define STOP_TOTAL_TIMEOUT_MS    2000U
+
+/* 配置表容量与总线数量在两张头文件里各写了一次，这里强制它们一致：
+ * 不一致会导致按配置下标索引句柄数组时越界，或按节点数遍历时漏掉电机。
+ */
+_Static_assert(MOTOR_CONFIG_BUS_COUNT == MOTOR_MANAGER_BUS_COUNT,
+               "motor_config.h与motor_manager.h里的CAN总线数量必须一致");
+_Static_assert(MOTOR_CONFIG_MAX_NODES == MOTOR_MANAGER_MAX_NODES,
+               "配置表容量与对外公开的容量上限必须一致");
 
 /* 这是STM32的软件任务步骤，不是电机心跳中的axis_state。
  * 每次主循环只执行当前到期的一步，然后立即返回。
@@ -87,7 +89,6 @@ typedef enum
 typedef struct
 {
     Motor_t motor;
-    float gear_ratio;
     uint8_t position_requested;
     uint8_t bus_index; /* 本电机所在总线，收帧时用它校验来源 */
 
@@ -97,20 +98,47 @@ typedef struct
      */
     uint8_t configured;
 
+    /* 该电机的固定配置（减速比、方向、限位、速度上限）。
+     * 只读，指向调用方传入的配置表；运行状态一律不进配置表。
+     */
+    const MotorConfig *cfg;
+
     /* 指向本电机使用的CAN控制器，所有发送都使用它 */
     FDCAN_HandleTypeDef *can;
 
-    /* 每台电机独立记录启动进度，两台可交替推进 */
+    /* 每台电机独立记录启动进度，多台可交替推进 */
     PositionStartStep start_step;
     uint32_t start_step_tick;      /* 最近一次步骤切换的时间，单位ms */
+    uint32_t start_begin_tick;     /* 整条位置启动流程的起点，用于总超时 */
     uint32_t start_heartbeat_tick; /* 闭环请求发送前的心跳时间，用于区分旧反馈 */
     float start_hold_rev;          /* 启动时捕获的保持位置，单位：电机轴转数 */
 
     /* 速度启动任务，与位置启动互斥 */
     SpeedStartStep speed_step;
     uint32_t speed_step_tick;      /* 最近一次步骤切换的时间，单位ms */
+    uint32_t speed_begin_tick;     /* 整条速度启动流程的起点，用于总超时 */
     uint32_t speed_heartbeat_tick; /* 闭环请求前的心跳时间，用于区分旧反馈 */
-    float speed_target_rev_s;      /* 闭环确认后再发送的目标速度 */
+
+    /* 速度目标有两个维度，都要分开存，各混一次就会各错一处。
+     *
+     * 维度一：关节方向还是驱动器方向。
+     * speed_joint_rev_s  用户请求的原值，正负号是关节正方向，事件上报用它；
+     * speed_driver_rev_s 乘过方向的电机轴值，这才是真正发给驱动器的。
+     * 两者只差一个符号，但"操作者请求的方向"和"驱动器收到的方向"
+     * 是两件不同的事，合成一个字段就必然有一边是错的。
+     *
+     * 维度二："已经发出去"还是"还等着发"。
+     * speed_*_rev_s          最后一次确实入队成功的目标，GetStatus上报它；
+     * speed_pending_*_rev_s  启动任务里等着发的那一个，只有SET_VELOCITY那一步读它。
+     *
+     * 为什么非分不可：接受启动请求时帧还没发，队列可能一直满到总超时。
+     * 那时若把请求值直接写进speed_*，GetStatus就会报出一个从没上过总线的
+     * 目标速度，与"最后一次成功下发"这句话正好相反。
+     */
+    float speed_joint_rev_s;
+    float speed_driver_rev_s;
+    float speed_pending_joint_rev_s;
+    float speed_pending_driver_rev_s;
 
     MotorStopStep stop_step;
     uint32_t stop_begin_tick;     /* 整个停止任务开始时间 */
@@ -118,7 +146,15 @@ typedef struct
     uint32_t stop_heartbeat_tick; /* 用于识别新的心跳 */
 } MotorSlot;
 
-static MotorSlot motors[MOTOR_COUNT];
+/* 按容量上限定长，实际使用前node_count个槽位；未用到的槽位configured为0 */
+static MotorSlot motors[MOTOR_CONFIG_MAX_NODES];
+
+/* 本次绑定的电机台数，1..MOTOR_CONFIG_MAX_NODES。未就绪时为0 */
+static uint8_t node_count;
+
+/* 最近一次初始化的失败原因，供应用层打印诊断 */
+static MotorConfig_Error init_error;
+static uint8_t init_error_index;
 
 /* 保存两条总线，用于初始化和轮流接收 */
 static FDCAN_HandleTypeDef *can_buses[CAN_BUS_COUNT];
@@ -152,7 +188,7 @@ static void *event_user;
 static void ClearNodeTable(void)
 {
     memset(motors, 0, sizeof(motors));
-    for (size_t i = 0U; i < MOTOR_COUNT; i++)
+    for (size_t i = 0U; i < MOTOR_CONFIG_MAX_NODES; i++)
     {
         motors[i].motor.node_id = MOTOR_MANAGER_INVALID_NODE;
         motors[i].configured = 0U;
@@ -167,7 +203,7 @@ static void ClearNodeTable(void)
  */
 static MotorSlot *FindMotor(uint8_t node_id, uint8_t bus_index)
 {
-    for (size_t i = 0U; i < MOTOR_COUNT; i++)
+    for (size_t i = 0U; i < node_count; i++)
     {
         if (motors[i].configured == 0U) continue;
         if (motors[i].motor.node_id != node_id) continue;
@@ -223,18 +259,39 @@ static void AbortStartToIdle(MotorSlot *slot)
  * 生命周期
  * ------------------------------------------------------------------ */
 
-HAL_StatusTypeDef MotorManager_Init(FDCAN_HandleTypeDef *can1,
-                                    FDCAN_HandleTypeDef *can2)
+HAL_StatusTypeDef MotorManager_InitWithConfig(const MotorConfig *configs,
+                                              uint8_t count,
+                                              FDCAN_HandleTypeDef *can1,
+                                              FDCAN_HandleTypeDef *can2)
 {
     /* 先无条件回到未就绪：下面任何一条失败路径返回时，
      * 模块都停在这里，控制接口全拒绝，也不会误用半绑定的节点表。
      */
     manager_ready = 0U;
+    node_count = 0U;
+    init_error = MOTOR_CONFIG_OK;
+    init_error_index = 0U;
     can_buses[0] = NULL;
     can_buses[1] = NULL;
     ClearNodeTable();
     heartbeat_activity = 0U;
 
+    /* 整表校验必须排在启动CAN和绑定电机之前，也排在任何"用bus_index索引
+     * 句柄数组"的代码之前：非法下标活到这里就会把别的内存当CAN句柄用。
+     * 校验不通过时两条总线都不启动，模块保持未就绪。
+     */
+    MotorConfig_Error err =
+        MotorConfig_Validate(configs, count, &init_error_index);
+
+    if (err != MOTOR_CONFIG_OK)
+    {
+        init_error = err;
+        return HAL_ERROR;
+    }
+
+    /* 句柄为空不是配置表的问题，readiness仍然是0，
+     * 但init_error保持OK，应用层据此区分"配置错了"和"总线句柄没传"。
+     */
     if (can1 == NULL || can2 == NULL) return HAL_ERROR;
 
     if (BSP_CAN_Start(can1) != HAL_OK) return HAL_ERROR;
@@ -252,25 +309,50 @@ HAL_StatusTypeDef MotorManager_Init(FDCAN_HandleTypeDef *can1,
 
     /* 上电清空各节点记录，软件零点必须分别重新设置。
      * 只有走完这个循环、configured置1，节点才算已配置。
+     * 只绑定配置表里真实存在的count台，其余槽位保持未配置。
      */
-    for (size_t i = 0U; i < MOTOR_COUNT; i++)
+    for (uint8_t i = 0U; i < count; i++)
     {
-        motors[i].motor.node_id = motor_config[i].node_id;
-        motors[i].gear_ratio = motor_config[i].gear_ratio;
-        motors[i].bus_index = motor_config[i].bus_index;
-        /* 每台电机绑定自己的总线，后续发送全部使用这个句柄 */
-        motors[i].can = can_buses[motor_config[i].bus_index];
+        motors[i].cfg = &configs[i];
+        motors[i].motor.node_id = configs[i].node_id;
+        motors[i].bus_index = configs[i].bus_index;
+        /* 每台电机绑定自己的总线，后续发送全部使用这个句柄。
+         * bus_index已经过校验，落在0..CAN_BUS_COUNT-1内。
+         */
+        motors[i].can = can_buses[configs[i].bus_index];
         motors[i].configured = 1U;
     }
+
+    node_count = count;
 
     memset(bus_rx_count, 0, sizeof(bus_rx_count));
     memset(bus_rx_dropped, 0, sizeof(bus_rx_dropped));
     memset(bus_last_unknown_id, 0, sizeof(bus_last_unknown_id));
 
-    /* 两条总线都启动、节点表全部绑定完成，才算就绪 */
+    /* 配置全部合法、两条总线都启动、节点表全部绑定完成，才算就绪 */
     manager_ready = 1U;
 
     return HAL_OK;
+}
+
+HAL_StatusTypeDef MotorManager_Init(FDCAN_HandleTypeDef *can1,
+                                    FDCAN_HandleTypeDef *can2)
+{
+    /* 默认配置表的封装，保持原有调用点不变 */
+    return MotorManager_InitWithConfig(g_motor_config,
+                                       MOTOR_CONFIG_DEFAULT_COUNT,
+                                       can1, can2);
+}
+
+uint8_t MotorManager_GetInitError(MotorConfig_Error *out_error,
+                                  uint8_t *out_index)
+{
+    if (out_error != NULL) *out_error = init_error;
+    if (out_index != NULL) *out_index = init_error_index;
+
+    /* 就绪了就没有失败原因可报；未就绪且init_error不是OK才是一次配置失败 */
+    if (manager_ready != 0U || init_error == MOTOR_CONFIG_OK) return 0U;
+    return 1U;
 }
 
 uint8_t MotorManager_IsReady(void)
@@ -334,7 +416,7 @@ static void ProcessMotorStop(MotorSlot *slot)
     uint32_t now = HAL_GetTick();
 
     /* 整个任务最多等待2秒，超时不冒充成功 */
-    if ((uint32_t)(now - slot->stop_begin_tick) >= 2000U)
+    if ((uint32_t)(now - slot->stop_begin_tick) >= STOP_TOTAL_TIMEOUT_MS)
     {
         slot->stop_step = MOTOR_STOP_FAILED;
         EmitEvent(MOTOR_MGR_EVENT_STOP_UNCONFIRMED, slot->motor.node_id, NULL);
@@ -365,9 +447,11 @@ static void ProcessMotorStop(MotorSlot *slot)
             /* 取消软件启动任务不能撤回已经入队的闭环请求。
              * 当前使用FIFO模式，IDLE排在此前命令之后。
              * 先等队列排空，再观察后续的新心跳。
+             *
+             * 排空判断走BSP而不是直接读寄存器：本模块只跟BSP打交道，
+             * 换成模拟总线时这段流程才有确定的回答。
              */
-            if (HAL_FDCAN_GetTxFifoFreeLevel(slot->can) ==
-                slot->can->Init.TxFifoQueueElmtsNbr)
+            if (BSP_CAN_TxQueueDrained(slot->can) != 0U)
             {
                 slot->stop_heartbeat_tick =
                     slot->motor.heartbeat_tick;
@@ -419,6 +503,21 @@ static void ProcessPositionStart(MotorSlot *slot)
         return;
     }
 
+    /* 总超时：从接受启动请求起算，队列满重试和步骤切换都不刷新它。
+     * 放在闭环确认之前判断——闭环阶段自己还有1500ms的阶段性超时，
+     * 但那个超时会被前面耗掉的时间推到总超时之后，此时应当以总超时为准。
+     * 用无符号差值比较，系统计时回绕后仍然成立。
+     */
+    if ((uint32_t)(now - slot->start_begin_tick) >= START_TOTAL_TIMEOUT_MS)
+    {
+        MotorManager_EventInfo info = {0};
+        info.abort_reason = MOTOR_MGR_ABORT_TOTAL_TIMEOUT;
+        EmitEvent(MOTOR_MGR_EVENT_POSITION_START_TIMEOUT,
+                  slot->motor.node_id, &info);
+        AbortStartToIdle(slot);
+        return;
+    }
+
     /* 闭环请求发出后，等待新心跳确认，而非只看发送返回值 */
     if (slot->start_step == POS_START_WAIT_HEARTBEAT)
     {
@@ -428,10 +527,13 @@ static void ProcessPositionStart(MotorSlot *slot)
             slot->start_step = POS_START_NONE;
             EmitEvent(MOTOR_MGR_EVENT_POSITION_READY, slot->motor.node_id, NULL);
         }
-        else if ((uint32_t)(now - slot->start_step_tick) >= 1500U)
+        else if ((uint32_t)(now - slot->start_step_tick) >=
+                 CLOSED_LOOP_TIMEOUT_MS)
         {
+            MotorManager_EventInfo info = {0};
+            info.abort_reason = MOTOR_MGR_ABORT_CLOSED_LOOP_TIMEOUT;
             EmitEvent(MOTOR_MGR_EVENT_POSITION_START_TIMEOUT,
-                      slot->motor.node_id, NULL);
+                      slot->motor.node_id, &info);
             AbortStartToIdle(slot);
         }
 
@@ -521,12 +623,8 @@ static void ProcessPositionStart(MotorSlot *slot)
     }
 
     /* 队列满不是失败：本帧没进队列，保持当前步骤，20ms后重发同一帧。
-     *
-     * 已知问题（不是本次拆分引入的）：这里刷新start_step_tick，
-     * 而20ms门控只看这个时间戳，所以重试次数没有自己的上界。
-     * 能中止它的只有顶部的失联/轴错误检查——心跳正常但发送队列持续满时，
-     * 本步骤会一直重试下去。1500ms超时只覆盖POS_START_WAIT_HEARTBEAT。
-     * 需要补一个覆盖整条启动流程的总超时，另行处理；在此之前操作者可用X取消。
+     * 这里刷新start_step_tick只影响20ms单步门控，重试次数本身不设上限；
+     * 兜底的是函数开头那个从接受请求起算的总超时，它不随重试刷新。
      */
     if (status == HAL_BUSY)
     {
@@ -571,6 +669,19 @@ static void ProcessSpeedStart(MotorSlot *slot)
         return;
     }
 
+    /* 总超时：与位置启动同一套规则，从接受速度启动请求起算。
+     * 放在闭环确认之前，理由同ProcessPositionStart。
+     */
+    if ((uint32_t)(now - slot->speed_begin_tick) >= START_TOTAL_TIMEOUT_MS)
+    {
+        MotorManager_EventInfo info = {0};
+        info.abort_reason = MOTOR_MGR_ABORT_TOTAL_TIMEOUT;
+        EmitEvent(MOTOR_MGR_EVENT_SPEED_START_TIMEOUT,
+                  slot->motor.node_id, &info);
+        AbortStartToIdle(slot);
+        return;
+    }
+
     /* 闭环请求发出后等待新心跳确认，而非只看发送返回值 */
     if (slot->speed_step == SPEED_START_WAIT_HEARTBEAT)
     {
@@ -580,10 +691,13 @@ static void ProcessSpeedStart(MotorSlot *slot)
             slot->speed_step = SPEED_START_SET_VELOCITY;
             slot->speed_step_tick = now;
         }
-        else if ((uint32_t)(now - slot->speed_step_tick) >= 1500U)
+        else if ((uint32_t)(now - slot->speed_step_tick) >=
+                 CLOSED_LOOP_TIMEOUT_MS)
         {
+            MotorManager_EventInfo info = {0};
+            info.abort_reason = MOTOR_MGR_ABORT_CLOSED_LOOP_TIMEOUT;
             EmitEvent(MOTOR_MGR_EVENT_SPEED_START_TIMEOUT,
-                      slot->motor.node_id, NULL);
+                      slot->motor.node_id, &info);
             AbortStartToIdle(slot);
         }
 
@@ -618,7 +732,11 @@ static void ProcessSpeedStart(MotorSlot *slot)
             break;
 
         case SPEED_START_ZERO:
-            /* 先给零速度，避免重新闭环时沿用驱动器里的旧速度 */
+            /* 先给零速度，避免重新闭环时沿用驱动器里的旧速度。
+             * 这一帧是启动流程自己的保护动作，不是操作者要的目标，
+             * 所以无论成没成功都不写进speed_*记录：写进去会让GetStatus
+             * 在目标还没发出去的时候报成0，把上一条历史值也一并抹掉。
+             */
             status = Motor_SetVelocity(
                 slot->can, slot->motor.node_id, 0.0f);
             next_step = SPEED_START_CLOSED_LOOP;
@@ -633,8 +751,12 @@ static void ProcessSpeedStart(MotorSlot *slot)
             break;
 
         case SPEED_START_SET_VELOCITY:
+            /* 发的是"待发送"那个，不是"已下发"那个：
+             * 后者是上一次成功的值，从这里发出去会让电机按旧速度转。
+             */
             status = Motor_SetVelocity(
-                slot->can, slot->motor.node_id, slot->speed_target_rev_s);
+                slot->can, slot->motor.node_id,
+                slot->speed_pending_driver_rev_s);
             next_step = SPEED_START_NONE;
             break;
 
@@ -650,7 +772,7 @@ static void ProcessSpeedStart(MotorSlot *slot)
     }
 
     /* 与位置启动一致：队列满时保持当前步骤重发，不中止整条启动流程。
-     * 同样存在"重试次数没有独立上界"的问题，见ProcessPositionStart里的说明。
+     * 兜底同样是函数开头的总超时，见ProcessPositionStart里的说明。
      */
     if (status == HAL_BUSY)
     {
@@ -672,9 +794,21 @@ static void ProcessSpeedStart(MotorSlot *slot)
 
     if (next_step == SPEED_START_NONE)
     {
-        /* 走到这里才说明驱动器已确认闭环，目标速度也确实发出去了 */
+        /* 只有SET_VELOCITY这一步会把next_step置成NONE，走到这里就说明
+         * 目标速度那一帧确实入队成功了——此时才把待发送值落到"已下发"记录。
+         * 记录放在这里而不是"接受请求"那一刻，是因为中间隔着整条启动流程；
+         * 队列若从这里开始一直满到总超时，记录就该停在旧值上不动。
+         */
+        slot->speed_joint_rev_s = slot->speed_pending_joint_rev_s;
+        slot->speed_driver_rev_s = slot->speed_pending_driver_rev_s;
+
+        /* 两个值一起报出去：velocity_rev_s是操作者请求的关节方向，
+         * 应用层据它提示正转/反转；驱动器实际收到的是另一个符号，
+         * 查总线或读驱动器回显时才对得上，所以也一并带上。
+         */
         MotorManager_EventInfo info = {0};
-        info.velocity_rev_s = slot->speed_target_rev_s;
+        info.velocity_rev_s = slot->speed_joint_rev_s;
+        info.velocity_driver_rev_s = slot->speed_driver_rev_s;
         EmitEvent(MOTOR_MGR_EVENT_SPEED_READY, slot->motor.node_id, &info);
     }
 }
@@ -695,8 +829,16 @@ static void MonitorRunning(MotorSlot *slot)
     /* 只在稳态运行期检查：启动和停止流程各自有失联与错误处理，
      * 这里插手会重复报告，还会和它们的取消逻辑抢状态。
      * STOP_FAILED算“没有停止任务在跑”：那条流程已经放弃，
-     * run_requested仍被它占着（只有IDLE CONFIRMED才会清），
-     * 若不在这里接手，一次失败的X会让该电机永远不再被监控。
+     * 若不在这里接手，一次失败的停止会让该电机永远不再被监控。
+     *
+     * 注意这里会清掉run_requested，停止流程超时失败时也是：
+     * RequestStop把它置1只是"确认退出闭环前先占住运行流程"的临时手段，
+     * 那条流程一旦放弃，占着就没意义了；此时若驱动器自己报的是非闭环状态，
+     * 就说明"软件以为在跑、实际没在跑"的脱节已经解除，这里如实清掉。
+     *
+     * 放行不等于可以重新启动：真正拦人的是stop_step，它停在FAILED上，
+     * 四个入口（起速度/起位置/下发位置/置零）都以它为准，与run_requested无关。
+     * 所以"成功停止"和"放弃停止"两条路都不会让电机被悄悄重新开起来。
      */
     if (slot->motor.run_requested == 0U ||
         slot->start_step != POS_START_NONE ||
@@ -754,12 +896,12 @@ void MotorManager_Process(void)
     ReceiveMotorFrames();
 
     /* 先推进所有停止任务，再考虑启动，停止优先 */
-    for (size_t i = 0U; i < MOTOR_COUNT; i++)
+    for (uint8_t i = 0U; i < node_count; i++)
     {
         ProcessMotorStop(&motors[i]);
     }
 
-    for (size_t i = 0U; i < MOTOR_COUNT; i++)
+    for (uint8_t i = 0U; i < node_count; i++)
     {
         if (motors[i].stop_step == MOTOR_STOP_NONE)
         {
@@ -772,7 +914,7 @@ void MotorManager_Process(void)
     /* 启停流程都处理完之后，再检查稳态运行有没有和驱动器脱节。
      * 放在最后：这一步可能清掉运行标记，让启动流程先跑完自己的判断。
      */
-    for (size_t i = 0U; i < MOTOR_COUNT; i++)
+    for (uint8_t i = 0U; i < node_count; i++)
     {
         MonitorRunning(&motors[i]);
     }
@@ -786,15 +928,15 @@ uint8_t MotorManager_GetNodeCount(void)
 {
     /* 未就绪时返回0：按GetNodeCount()遍历的调用方一台都不会碰 */
     if (manager_ready == 0U) return 0U;
-    return (uint8_t)MOTOR_COUNT;
+    return node_count;
 }
 
 uint8_t MotorManager_GetNodeId(uint8_t index)
 {
     /* 未就绪时不返回任何节点号，尤其不能返回0 */
     if (manager_ready == 0U) return MOTOR_MANAGER_INVALID_NODE;
-    if (index >= (uint8_t)MOTOR_COUNT) return MOTOR_MANAGER_INVALID_NODE;
-    return motor_config[index].node_id;
+    if (index >= node_count) return MOTOR_MANAGER_INVALID_NODE;
+    return motors[index].cfg->node_id;
 }
 
 uint8_t MotorManager_IsNodeConfigured(uint8_t node_id)
@@ -809,7 +951,7 @@ uint8_t MotorManager_AnyStopPending(void)
     /* 未就绪时没有任何停止任务在推进 */
     if (manager_ready == 0U) return 0U;
 
-    for (size_t i = 0U; i < MOTOR_COUNT; i++)
+    for (uint8_t i = 0U; i < node_count; i++)
     {
         if (motors[i].stop_step != MOTOR_STOP_NONE &&
             motors[i].stop_step != MOTOR_STOP_FAILED)
@@ -860,18 +1002,28 @@ MotorManager_Result MotorManager_GetStatus(uint8_t node_id,
     out->stop_pending = (slot->stop_step != MOTOR_STOP_NONE &&
                          slot->stop_step != MOTOR_STOP_FAILED) ? 1U : 0U;
     out->stop_failed = (slot->stop_step == MOTOR_STOP_FAILED) ? 1U : 0U;
+    /* 原始反馈按驱动器原始含义原样给出，不在这里改符号 */
     out->position_rev = motor->position_rev;
     out->velocity_rev_s = motor->velocity_rev_s;
 
-    /* 输出轴角度由本模块换算，应用层不接触减速比。
+    /* 目标速度与实测速度一起给出来，才看得出"下发的"和"正在跑的"差多少。
+     * 两个表示都带上：关节方向的那个给操作者看，电机轴那个对总线报文。
+     */
+    out->command_joint_rev_s = slot->speed_joint_rev_s;
+    out->command_driver_rev_s = slot->speed_driver_rev_s;
+
+    /* 输出轴角度由本模块换算，应用层不接触减速比和方向。
+     * 方向同时作用于反馈和目标，不能只反转发送指令——否则方向为-1时
+     * 显示出来的角度会与刚下发的目标反号，看起来像"没走到位"。
      * 位置不是有限数时不给出角度，避免把无意义的数字显示出去。
      */
     if (motor->feedback_valid != 0U && isfinite(motor->position_rev) &&
         isfinite(motor->zero_position_rev) &&
-        isfinite(slot->gear_ratio) && slot->gear_ratio > 0.0f)
+        isfinite(slot->cfg->gear_ratio) && slot->cfg->gear_ratio > 0.0f)
     {
-        out->angle_deg = (motor->position_rev - motor->zero_position_rev) *
-                         (360.0f / slot->gear_ratio);
+        out->angle_deg = slot->cfg->direction *
+                         (motor->position_rev - motor->zero_position_rev) *
+                         (360.0f / slot->cfg->gear_ratio);
     }
 
     return MOTOR_MGR_ACCEPTED;
@@ -970,21 +1122,32 @@ static MotorManager_Result PrepareTarget(MotorSlot *slot,
         return MOTOR_MGR_REJECTED_NO_FEEDBACK;
     }
 
-    if (!isfinite(angle_deg) || fabsf(angle_deg) > TEST_ANGLE_LIMIT_DEG)
+    /* 角度限位来自该电机的固定配置，不再是全局常量。
+     * 同时比较上下限而不是只比绝对值：将来某台电机配成不对称限位时
+     * 也能正确挡住。
+     */
+    if (!isfinite(angle_deg) ||
+        angle_deg < slot->cfg->min_angle_deg ||
+        angle_deg > slot->cfg->max_angle_deg)
     {
         return MOTOR_MGR_REJECTED_RANGE;
     }
 
     /* 零点和减速比也必须有效，才能进行单位换算 */
     if (!isfinite(slot->motor.zero_position_rev) ||
-        !isfinite(slot->gear_ratio) || slot->gear_ratio <= 0.0f)
+        !isfinite(slot->cfg->gear_ratio) || slot->cfg->gear_ratio <= 0.0f)
     {
         return MOTOR_MGR_REJECTED_CONFIG;
     }
 
-    /* 把输出轴目标角度换算成电机轴转数，交给驱动器执行 */
+    /* 输出轴目标角度换算成电机轴转数：
+     *   电机轴目标 = 软件零点 + 方向 × 输出轴角度 × 减速比 ÷ 360
+     * 方向乘在这里，与GetStatus里反馈换算用的方向是同一个，
+     * 保证"发出去的角度"和"读回来的角度"在同一套符号下。
+     */
     *target_rev = slot->motor.zero_position_rev
-                + angle_deg * slot->gear_ratio / 360.0f;
+                + slot->cfg->direction * angle_deg *
+                  slot->cfg->gear_ratio / 360.0f;
 
     if (!isfinite(*target_rev))
     {
@@ -1044,6 +1207,11 @@ MotorManager_Result MotorManager_StartPosition(uint8_t node_id)
     slot->start_step = POS_START_VELOCITY;
     slot->start_step_tick = now;
 
+    /* 总超时从"接受请求"这一刻起算。后面无论重试多少次、切多少步，
+     * 都不再动这个时间戳。
+     */
+    slot->start_begin_tick = now;
+
     /* 从登记任务起就占用运行流程，禁止中途置零或切速度模式。
      * 这些是请求标记，不代表驱动器已经进入闭环。
      */
@@ -1061,6 +1229,15 @@ MotorManager_Result MotorManager_StartVelocity(uint8_t node_id,
     MotorSlot *slot = FindMotor(node_id, ANY_BUS_INDEX);
     if (slot == NULL) return MOTOR_MGR_REJECTED_NODE;
     if (!isfinite(velocity_rev_s)) return MOTOR_MGR_REJECTED_ARG;
+
+    /* 速度上限来自该电机的固定配置，单位仍是电机轴转/秒。
+     * 超限直接拒绝、一帧不发：静默截断会让操作者以为电机在按他给的速度转。
+     * 方向只有±1，取绝对值比较即可，不必区分符号。
+     */
+    if (fabsf(velocity_rev_s) > slot->cfg->max_velocity_rev_s)
+    {
+        return MOTOR_MGR_REJECTED_SPEED_LIMIT;
+    }
 
     if (slot->stop_step != MOTOR_STOP_NONE)
     {
@@ -1097,18 +1274,37 @@ MotorManager_Result MotorManager_StartVelocity(uint8_t node_id,
     /* 已经在速度模式运行：只更新速度，不重走整段启动流程 */
     if (slot->motor.run_requested != 0U)
     {
+        float driver_rev_s = slot->cfg->direction * velocity_rev_s;
         HAL_StatusTypeDef status = Motor_SetVelocity(
-            slot->can, slot->motor.node_id, velocity_rev_s);
+            slot->can, slot->motor.node_id, driver_rev_s);
 
         /* 队列满说明新速度没发出去，电机仍按旧速度转，必须如实返回 */
         if (status == HAL_BUSY) return MOTOR_MGR_REJECTED_TX_BUSY;
         if (status != HAL_OK) return MOTOR_MGR_REJECTED_TX_ERROR;
+
+        /* 发送成功才记录：这两个值是"已下发"的快照，不是"用户想要"的意图。
+         * 发失败时留着旧值，后面的事件才不会报一个从没发出去的速度。
+         *
+         * 这条路径直接用返回值定成败，没有"待发送"这一步：帧在同一句话里
+         * 就发出去了，不存在"接受了但还没发"的中间状态。
+         */
+        slot->speed_joint_rev_s = velocity_rev_s;
+        slot->speed_driver_rev_s = driver_rev_s;
+
         return MOTOR_MGR_ACCEPTED_UPDATED;
     }
 
-    slot->speed_target_rev_s = velocity_rev_s;
+    /* 接受请求只写"待发送"，不写"已下发"记录：这一刻一帧都还没发出去。
+     * 记录要等到SET_VELOCITY那一步真的入队成功才落笔——否则队列满到总超时
+     * 时，GetStatus会报出一个从没上过总线的目标速度。
+     */
+    slot->speed_pending_joint_rev_s = velocity_rev_s;
+    slot->speed_pending_driver_rev_s = slot->cfg->direction * velocity_rev_s;
     slot->speed_step = SPEED_START_CLEAR_ERRORS;
     slot->speed_step_tick = HAL_GetTick();
+
+    /* 总超时从"接受请求"这一刻起算，重试和步骤切换都不刷新它 */
+    slot->speed_begin_tick = slot->speed_step_tick;
 
     /* 和位置启动一样，登记时就占用运行流程：
      * 期间禁止置零或切位置模式，直到确认退出闭环。
@@ -1203,8 +1399,7 @@ MotorManager_GroupOutcome MotorManager_SetGroupPositions(
         return MOTOR_MGR_GROUP_REJECTED;
     }
 
-    if (targets == NULL || count == 0U ||
-        count > (uint8_t)MOTOR_COUNT)
+    if (targets == NULL || count == 0U || count > node_count)
     {
         return MOTOR_MGR_GROUP_REJECTED;
     }
@@ -1232,7 +1427,8 @@ MotorManager_GroupOutcome MotorManager_SetGroupPositions(
     /* 第一阶段：检查整组目标，不发送任何CAN。
      * 任意一台不满足条件，本条指令就一台都不发。
      */
-    float target_rev[MOTOR_COUNT];
+    /* 按配置容量上限定长，不按实际节点数——数组长度必须是编译期常量 */
+    float target_rev[MOTOR_CONFIG_MAX_NODES];
 
     for (uint8_t i = 0U; i < count; i++)
     {
@@ -1333,7 +1529,7 @@ uint8_t MotorManager_RequestStopAll(void)
 
     uint8_t scheduled = 0U;
 
-    for (size_t i = 0U; i < MOTOR_COUNT; i++)
+    for (uint8_t i = 0U; i < node_count; i++)
     {
         if (MotorManager_RequestStop(motors[i].motor.node_id) ==
             MOTOR_MGR_ACCEPTED)

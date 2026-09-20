@@ -21,7 +21,9 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#if defined(MOTOR_MANAGER_SELFTEST)
+#if defined(MOTOR_MANAGER_SIMTEST)
+#include "motor_manager_simtest.h"
+#elif defined(MOTOR_MANAGER_SELFTEST)
 #include "motor_manager_selftest.h"
 #else
 #include "motor_test.h"
@@ -112,7 +114,12 @@ int main(void)
    * 打开MOTOR_MANAGER_SELFTEST时换成管理层的直接调用自检，
    * 它不解析串口命令，只用来验证管理层的守卫本身是否生效。
    */
-#if defined(MOTOR_MANAGER_SELFTEST)
+#if defined(MOTOR_MANAGER_SIMTEST)
+  if (MotorManagerSimTest_Init(&hfdcan1, &hfdcan2, &huart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+#elif defined(MOTOR_MANAGER_SELFTEST)
   if (MotorManagerSelfTest_Init(&hfdcan1, &hfdcan2, &huart1) != HAL_OK)
   {
     Error_Handler();
@@ -133,7 +140,9 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     /* 硬件初始化保留在main；协议和测试逻辑由分层模块实现。 */
-#if defined(MOTOR_MANAGER_SELFTEST)
+#if defined(MOTOR_MANAGER_SIMTEST)
+    MotorManagerSimTest_Process();
+#elif defined(MOTOR_MANAGER_SELFTEST)
     MotorManagerSelfTest_Process();
 #else
     MotorTest_Process();

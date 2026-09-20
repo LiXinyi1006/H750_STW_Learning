@@ -1,6 +1,7 @@
 #include "motor_manager_selftest.h"
 #include "motor_manager.h"
 #include "bsp_uart.h"
+#include <math.h>  /* NAN、INFINITY：构造非有限配置值 */
 #include <stdio.h>
 #include <string.h>
 
@@ -61,6 +62,7 @@ static const char *ResultName(MotorManager_Result result)
         case MOTOR_MGR_REJECTED_NEEDS_P:      return "NEEDS_P";
         case MOTOR_MGR_REJECTED_NOT_READY:    return "NOT_READY";
         case MOTOR_MGR_REJECTED_RANGE:        return "RANGE";
+        case MOTOR_MGR_REJECTED_SPEED_LIMIT:  return "SPEED_LIMIT";
         case MOTOR_MGR_REJECTED_CONFIG:       return "CONFIG";
         case MOTOR_MGR_REJECTED_TARGET:       return "TARGET";
         case MOTOR_MGR_REJECTED_TX_BUSY:      return "TX_BUSY";
@@ -79,6 +81,180 @@ static void ReportReason(const char *label, MotorManager_Result actual,
     snprintf(text, sizeof(text), "    %s: %s (want %s)\r\n",
              label, ResultName(actual), ResultName(expected));
     TestPrint(text);
+}
+
+/* ------------------------------------------------------------------
+ * 配置表校验：纯函数，不碰管理模块、不碰CAN、不可能让电机转动
+ *
+ * 每个用例从一张合法表出发只改一个字段，这样失败时一定是那一项没被查到，
+ * 而不是被别的错误先挡住。出错下标也一起比对：只报"配置错了"却指不出
+ * 是第几台，现场还是得靠猜。
+ * ------------------------------------------------------------------ */
+
+/* 一张各项都合法的单条目模板，用例只改需要触发错误的那一项 */
+static MotorConfig kGood;
+
+static void ResetGood(void)
+{
+    kGood.node_id = 8U;
+    kGood.bus_index = 0U;
+    kGood.gear_ratio = 8.0f;
+    kGood.direction = 1.0f;
+    kGood.min_angle_deg = -30.0f;
+    kGood.max_angle_deg = 30.0f;
+    kGood.max_velocity_rev_s = 3.0f;
+}
+
+/* 每个校验用例：给一份被改坏的单条目配置，比对错误类型和出错下标 */
+static void CheckConfigError(const char *label, MotorConfig_Error expected)
+{
+    uint8_t index = 0xFFU;
+    MotorConfig_Error got = MotorConfig_Validate(&kGood, 1U, &index);
+
+    Report(label, got, expected);
+    Report("      index=0", index, 0);
+}
+
+/* 合法八节点表：ID全表唯一、通道都合法、其余字段用模板值。
+ * 只用来验证校验和绑定，不要求现场真的接八台电机。
+ */
+static const MotorConfig kEightNodes[8] = {
+    {1U, 1U, 8.0f, 1.0f, -30.0f,  30.0f, 3.0f},
+    {2U, 0U, 8.0f, 1.0f, -30.0f,  30.0f, 3.0f},
+    {3U, 1U, 8.0f, 1.0f, -30.0f,  30.0f, 3.0f},
+    {4U, 0U, 8.0f, 1.0f, -30.0f,  30.0f, 3.0f},
+    {5U, 1U, 8.0f, 1.0f, -30.0f,  30.0f, 3.0f},
+    {6U, 0U, 8.0f, 1.0f, -30.0f,  30.0f, 3.0f},
+    {7U, 1U, 8.0f, 1.0f, -30.0f,  30.0f, 3.0f},
+    {8U, 0U, 8.0f, 1.0f, -30.0f,  30.0f, 3.0f}
+};
+
+/* 反向配置：方向-1，限位不对称且不含正区间，减速比也与默认不同。
+ * 只用它验证校验通过和绑定映射；方向对角度换算的作用需要反馈，
+ * 由SIMTEST构建覆盖。
+ */
+static const MotorConfig kReverseNode = {
+    8U, 0U, 4.0f, -1.0f, -45.0f, 15.0f, 1.5f
+};
+
+static void RunConfigValidationTests(void)
+{
+    uint8_t index = 0xFFU;
+    MotorConfig_Error got;
+
+    TestPrint("\r\n== PHASE 1: CONFIG VALIDATION (pure, no CAN) ==\r\n");
+
+    /* 合法：默认两节点表必须原样通过 */
+    got = MotorConfig_Validate(g_motor_config,
+                               MOTOR_CONFIG_DEFAULT_COUNT, &index);
+    Report("1   default table valid", got, MOTOR_CONFIG_OK);
+    Report("1   default count is 2", MOTOR_CONFIG_DEFAULT_COUNT, 2);
+    Report("1   default node(0)", g_motor_config[0].node_id, 8);
+    Report("1   default node(1)", g_motor_config[1].node_id, 1);
+    Report("1   default bus(0)", g_motor_config[0].bus_index, 0);
+    Report("1   default bus(1)", g_motor_config[1].bus_index, 1);
+
+    /* 合法：八节点表 */
+    got = MotorConfig_Validate(kEightNodes, 8U, &index);
+    Report("2   eight nodes valid", got, MOTOR_CONFIG_OK);
+
+    /* 合法：方向-1、限位不对称、减速比不同 */
+    got = MotorConfig_Validate(&kReverseNode, 1U, &index);
+    Report("3   direction -1 valid", got, MOTOR_CONFIG_OK);
+
+    /* 空指针 */
+    got = MotorConfig_Validate(NULL, 1U, &index);
+    Report("4   NULL table", got, MOTOR_CONFIG_ERR_NULL);
+
+    /* 数量越界：0和超过8都要拒绝 */
+    ResetGood();
+    got = MotorConfig_Validate(&kGood, 0U, &index);
+    Report("5   count 0", got, MOTOR_CONFIG_ERR_COUNT);
+    got = MotorConfig_Validate(&kGood,
+                               (uint8_t)(MOTOR_CONFIG_MAX_NODES + 1U), &index);
+    Report("6   count > 8", got, MOTOR_CONFIG_ERR_COUNT);
+
+    /* 节点ID超出协议范围。用八节点表改最后一个，验证下标指向出错项 */
+    {
+        MotorConfig bad[8];
+        memcpy(bad, kEightNodes, sizeof(bad));
+        bad[7].node_id = (uint8_t)(MOTOR_CONFIG_NODE_ID_MAX + 1U);
+        index = 0xFFU;
+        got = MotorConfig_Validate(bad, 8U, &index);
+        Report("7   node id 64", got, MOTOR_CONFIG_ERR_NODE_ID);
+        Report("7   index points at 7", index, 7);
+    }
+
+    /* 节点ID重复：全局唯一才能按节点号定位 */
+    {
+        MotorConfig bad[2] = { kReverseNode, kReverseNode };
+        index = 0xFFU;
+        got = MotorConfig_Validate(bad, 2U, &index);
+        Report("8   duplicate node id", got, MOTOR_CONFIG_ERR_NODE_DUP);
+        Report("8   index points at 1", index, 1);
+    }
+
+    /* CAN通道越界：必须在索引句柄数组之前被挡住 */
+    ResetGood();
+    kGood.bus_index = MOTOR_CONFIG_BUS_COUNT;
+    CheckConfigError("9   bus index 2", MOTOR_CONFIG_ERR_BUS);
+
+    /* 减速比：零、负、NaN都拒绝 */
+    ResetGood();
+    kGood.gear_ratio = 0.0f;
+    CheckConfigError("10  gear 0", MOTOR_CONFIG_ERR_GEAR);
+
+    ResetGood();
+    kGood.gear_ratio = -8.0f;
+    CheckConfigError("11  gear negative", MOTOR_CONFIG_ERR_GEAR);
+
+    ResetGood();
+    kGood.gear_ratio = (float)NAN;
+    CheckConfigError("12  gear NaN", MOTOR_CONFIG_ERR_GEAR);
+
+    /* 方向：只允许+1或-1。0会把所有目标压成零点，必须拒绝 */
+    ResetGood();
+    kGood.direction = 0.0f;
+    CheckConfigError("13  direction 0", MOTOR_CONFIG_ERR_DIRECTION);
+
+    ResetGood();
+    kGood.direction = -0.5f;
+    CheckConfigError("14  direction -0.5", MOTOR_CONFIG_ERR_DIRECTION);
+
+    /* 限位：颠倒、不含零点、非有限，全部拒绝 */
+    ResetGood();
+    kGood.min_angle_deg = 30.0f;
+    kGood.max_angle_deg = -30.0f;
+    CheckConfigError("15  limits swapped", MOTOR_CONFIG_ERR_ANGLE);
+
+    ResetGood();
+    kGood.min_angle_deg = 5.0f;
+    kGood.max_angle_deg = 30.0f;
+    CheckConfigError("16  limits exclude zero", MOTOR_CONFIG_ERR_ANGLE);
+
+    ResetGood();
+    kGood.max_angle_deg = (float)NAN;
+    CheckConfigError("17  limit NaN", MOTOR_CONFIG_ERR_ANGLE);
+
+    /* 速度上限：零、负、非有限都拒绝 */
+    ResetGood();
+    kGood.max_velocity_rev_s = 0.0f;
+    CheckConfigError("18  speed limit 0", MOTOR_CONFIG_ERR_VELOCITY);
+
+    ResetGood();
+    kGood.max_velocity_rev_s = (float)INFINITY;
+    CheckConfigError("19  speed limit inf", MOTOR_CONFIG_ERR_VELOCITY);
+
+    /* 出参允许为NULL：只看结论的调用方不该被强制传一个用不到的变量 */
+    ResetGood();
+    got = MotorConfig_Validate(&kGood, 1U, NULL);
+    Report("20  NULL out_index ok", got, MOTOR_CONFIG_OK);
+
+    /* 出错时NULL出参也不能崩 */
+    ResetGood();
+    kGood.direction = 2.0f;
+    got = MotorConfig_Validate(&kGood, 1U, NULL);
+    Report("20  NULL out_index on error", got, MOTOR_CONFIG_ERR_DIRECTION);
 }
 
 /* ------------------------------------------------------------------
@@ -276,6 +452,130 @@ static void RunReadyTests(void)
            MotorManager_RequestStopAll(), 1);
 }
 
+/* ------------------------------------------------------------------
+ * 换一张配置表重新绑定
+ *
+ * 再次Init之前必须先把两条总线停掉：HAL_FDCAN_Start在State为BUSY时直接
+ * 返回HAL_ERROR，不停就永远重新初始化不了。正常固件不会反复Init，
+ * 所以管理层没有提供反初始化接口，这里直接调HAL——这是诊断构建独有的操作。
+ * ------------------------------------------------------------------ */
+
+static void StopBuses(FDCAN_HandleTypeDef *can1, FDCAN_HandleTypeDef *can2)
+{
+    (void)HAL_FDCAN_Stop(can1);
+    (void)HAL_FDCAN_Stop(can2);
+}
+
+static void RunEightNodeBindingTests(FDCAN_HandleTypeDef *can1,
+                                     FDCAN_HandleTypeDef *can2)
+{
+    TestPrint("\r\n== PHASE C: REBIND WITH A LEGAL 8-NODE TABLE ==\r\n");
+
+    StopBuses(can1, can2);
+
+    Report("C1  reinit 8 nodes",
+           MotorManager_InitWithConfig(kEightNodes, 8U, can1, can2), HAL_OK);
+    Report("C2  IsReady", MotorManager_IsReady(), 1);
+    Report("C3  GetNodeCount", MotorManager_GetNodeCount(), 8);
+
+    /* 映射必须逐条对上，只比数量会漏掉"节点绑错总线"这类错误 */
+    for (uint8_t i = 0U; i < 8U; i++)
+    {
+        MotorManager_Status status;
+        char label[40];
+
+        snprintf(label, sizeof(label), "C4  idx%u node id",
+                 (unsigned int)i);
+        Report(label, MotorManager_GetNodeId(i), kEightNodes[i].node_id);
+
+        snprintf(label, sizeof(label), "C5  node%u bus",
+                 (unsigned int)kEightNodes[i].node_id);
+
+        if (MotorManager_GetStatus(kEightNodes[i].node_id, &status) !=
+            MOTOR_MGR_ACCEPTED)
+        {
+            Report(label, -1, (long)kEightNodes[i].bus_index);
+            continue;
+        }
+
+        Report(label, status.bus_index, kEightNodes[i].bus_index);
+    }
+
+    Report("C6  node 0 not configured",
+           MotorManager_IsNodeConfigured(0U), 0);
+    Report("C7  index 8 invalid",
+           MotorManager_GetNodeId(8U), MOTOR_MANAGER_INVALID_NODE);
+}
+
+/* 非法配置必须在启动CAN和绑定电机之前就被挡住。
+ * 通道越界那条尤其关键：校验若排在索引句柄数组之后，这里会越界读到
+ * 不属于本模块的内存——现象是随机崩溃，不是一条干净的报错。
+ */
+static void RunBadConfigRejectTests(FDCAN_HandleTypeDef *can1,
+                                    FDCAN_HandleTypeDef *can2)
+{
+    MotorConfig_Error error = MOTOR_CONFIG_OK;
+    uint8_t index = 0xFFU;
+    MotorConfig bad;
+    MotorManager_Status status;
+
+    TestPrint("\r\n== PHASE D: BAD CONFIG REJECTED BEFORE CAN ACCESS ==\r\n");
+
+    ResetGood();
+    bad = kGood;
+    bad.bus_index = 9U;
+
+    Report("D1  bad bus init fails",
+           MotorManager_InitWithConfig(&bad, 1U, can1, can2), HAL_ERROR);
+    Report("D2  stays not ready", MotorManager_IsReady(), 0);
+    Report("D3  GetNodeCount 0", MotorManager_GetNodeCount(), 0);
+
+    /* 结构化诊断：错误类型 + 出错配置项下标 */
+    Report("D4  GetInitError reports",
+           MotorManager_GetInitError(&error, &index), 1);
+    Report("D4  error is BUS", error, MOTOR_CONFIG_ERR_BUS);
+    Report("D4  error index 0", index, 0);
+
+    /* 未就绪时控制接口一律拒绝，而且不能把节点0误认成一台电机 */
+    Report("D5  GetStatus(8)",
+           MotorManager_GetStatus(8U, &status), MOTOR_MGR_REJECTED_NOT_INIT);
+    Report("D6  GetStatus(0)",
+           MotorManager_GetStatus(0U, &status), MOTOR_MGR_REJECTED_NOT_INIT);
+    Report("D7  StartVelocity",
+           MotorManager_StartVelocity(8U, 1.0f), MOTOR_MGR_REJECTED_NOT_INIT);
+    Report("D8  RequestStop",
+           MotorManager_RequestStop(8U), MOTOR_MGR_REJECTED_NOT_INIT);
+    Report("D9  IsNodeConfigured(8)",
+           MotorManager_IsNodeConfigured(8U), 0);
+
+    /* 句柄为空不是配置表的问题：readiness同样是0，
+     * 但GetInitError必须报"没有配置错误"，否则操作者会去改一张没问题的表。
+     */
+    Report("D10 NULL can init fails",
+           MotorManager_InitWithConfig(kEightNodes, 8U, can1, NULL), HAL_ERROR);
+    Report("D11 stays not ready", MotorManager_IsReady(), 0);
+    Report("D12 no config error",
+           MotorManager_GetInitError(&error, &index), 0);
+}
+
+/* 自检跑完把默认配置装回去，板上留一个能正常工作的状态 */
+static void RestoreDefaultConfig(FDCAN_HandleTypeDef *can1,
+                                 FDCAN_HandleTypeDef *can2)
+{
+    TestPrint("\r\n== PHASE E: RESTORE DEFAULT CONFIG ==\r\n");
+
+    StopBuses(can1, can2);
+
+    Report("E1  Init default",
+           MotorManager_Init(can1, can2), HAL_OK);
+    Report("E2  IsReady", MotorManager_IsReady(), 1);
+    Report("E3  GetNodeCount", MotorManager_GetNodeCount(), 2);
+    Report("E4  node at idx0", MotorManager_GetNodeId(0U), 8);
+    Report("E5  node at idx1", MotorManager_GetNodeId(1U), 1);
+    Report("E6  node 8 configured", MotorManager_IsNodeConfigured(8U), 1);
+    Report("E7  node 1 configured", MotorManager_IsNodeConfigured(1U), 1);
+}
+
 HAL_StatusTypeDef MotorManagerSelfTest_Init(FDCAN_HandleTypeDef *can1,
                                             FDCAN_HandleTypeDef *can2,
                                             UART_HandleTypeDef *uart)
@@ -286,6 +586,12 @@ HAL_StatusTypeDef MotorManagerSelfTest_Init(FDCAN_HandleTypeDef *can1,
     if (BSP_UART_Start(uart) != HAL_OK) return HAL_ERROR;
 
     TestPrint("\r\n=== MOTOR MANAGER DIRECT-CALL SELFTEST ===\r\n");
+    TestPrint("NO COMMAND IS SENT: NO MOTOR MOVES DURING THIS TEST\r\n");
+
+    /* 配置校验是纯函数，可以最先跑，也必须在Init之前跑：
+     * 它只判断一张表，不碰管理模块，不碰CAN。
+     */
+    RunConfigValidationTests();
 
     /* 阶段A必须在MotorManager_Init之前跑：静态存储的管理模块此时未就绪 */
     RunNotReadyTests();
@@ -297,6 +603,9 @@ HAL_StatusTypeDef MotorManagerSelfTest_Init(FDCAN_HandleTypeDef *can1,
     }
 
     RunReadyTests();
+    RunEightNodeBindingTests(can1, can2);
+    RunBadConfigRejectTests(can1, can2);
+    RestoreDefaultConfig(can1, can2);
 
     char summary[80];
     snprintf(summary, sizeof(summary),

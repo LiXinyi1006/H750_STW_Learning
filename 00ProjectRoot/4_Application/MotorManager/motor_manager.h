@@ -2,6 +2,7 @@
 #define MOTOR_MANAGER_H
 
 #include "stm32h7xx_hal.h"
+#include "motor_config.h"
 
 /* 电机管理模块：持有电机配置表和各节点运行数据，负责在线判断、反馈有效性、
  * 位置/速度启停状态机、CAN反馈收发与按节点分发、运行期异常监测。
@@ -18,8 +19,17 @@
  * 事件回调由MotorManager_Process在主循环上下文同步调用，
  * 因此回调里只应做非阻塞输出，不要阻塞、不要再回调本模块的控制接口。
  *
- * 本模块固定持有电机配置表，暂不支持运行时增删节点，也不引入关节编号映射，
- * 对外仍以节点ID寻址。节点8在FDCAN1（bus_index=0），节点1在FDCAN2（bus_index=1）。
+ * 配置与运行状态分离：固定参数（节点ID、CAN通道、减速比、方向、角度限位、
+ * 速度上限）放在motor_config.c的配置表里，本模块只读取；软件零点、反馈、
+ * 启停进度等运行状态由本模块私有持有。
+ *
+ * 本模块不在运行时增删节点，也不引入关节编号映射，对外仍以节点ID寻址。
+ * 默认配置：节点8在FDCAN1（bus_index=0），节点1在FDCAN2（bus_index=1）。
+ *
+ * 启动流程有总超时：位置和速度启动都从"接受请求"起计时，当前取3000ms，
+ * 队列满重试和步骤切换都不会刷新它。超时后取消启动、走现有停止流程，
+ * 并以MOTOR_MGR_ABORT_TOTAL_TIMEOUT通过事件回调报告原因。
+ * 闭环确认阶段另有独立的1500ms阶段性超时，两者同时生效。
  */
 
 /* 配置表容量上限，应用层用它给"一次涉及多台电机"的数组定长。 */
@@ -58,20 +68,26 @@ typedef enum
     MOTOR_MGR_REJECTED_NO_ZERO,       /* 未设置软件零点 */
     MOTOR_MGR_REJECTED_NEEDS_P,       /* 尚未按P进入位置保持 */
     MOTOR_MGR_REJECTED_NOT_READY,     /* 位置控制未就绪（未闭环或失联） */
-    MOTOR_MGR_REJECTED_RANGE,         /* 目标超出本阶段允许的测试范围 */
+    MOTOR_MGR_REJECTED_RANGE,         /* 目标超出该电机配置的角度限位 */
+    MOTOR_MGR_REJECTED_SPEED_LIMIT,   /* 速度超过该电机配置的速度上限 */
     MOTOR_MGR_REJECTED_CONFIG,        /* 减速比等配置无效，无法换算 */
     MOTOR_MGR_REJECTED_TARGET,        /* 换算后的目标不是有限数 */
     MOTOR_MGR_REJECTED_TX_BUSY,       /* CAN发送队列满，本帧没发出去，可重发 */
     MOTOR_MGR_REJECTED_TX_ERROR,      /* CAN发送失败，重发不会成功 */
 } MotorManager_Result;
 
-/* 启动流程被取消的原因，随MOTOR_MGR_EVENT_*_START_ABORTED给出。 */
+/* 启动流程被取消的原因。
+ * 随MOTOR_MGR_EVENT_*_START_ABORTED给出，也随超时事件
+ * MOTOR_MGR_EVENT_*_START_TIMEOUT给出，便于区分是哪种超时。
+ */
 typedef enum
 {
     MOTOR_MGR_ABORT_HEARTBEAT_OR_ERROR = 0, /* 启动期间失联或出现轴错误 */
     MOTOR_MGR_ABORT_NOT_IDLE,               /* 进入闭环前驱动器不在IDLE */
     MOTOR_MGR_ABORT_POSITION_NOT_STABLE,    /* 写初始目标前位置不稳 */
     MOTOR_MGR_ABORT_INVALID_STEP,           /* 流程进入未定义步骤 */
+    MOTOR_MGR_ABORT_TOTAL_TIMEOUT,          /* 整条启动流程超过总超时 */
+    MOTOR_MGR_ABORT_CLOSED_LOOP_TIMEOUT,    /* 等待闭环确认的阶段性超时 */
 } MotorManager_AbortReason;
 
 /* 运行期软件释放运行标记的原因，随MOTOR_MGR_EVENT_RUN_RELEASED给出。 */
@@ -116,7 +132,17 @@ typedef struct
     uint8_t abort_reason;    /* MotorManager_AbortReason，启动取消事件使用 */
     uint8_t release_reason;  /* MotorManager_ReleaseReason，运行释放事件使用 */
     uint8_t last_axis_state; /* 最后已知的驱动器状态，RUN_RELEASED使用 */
-    float   velocity_rev_s;  /* 已下发的目标速度，单位：电机轴转/秒，SPEED_READY使用 */
+
+    /* 已下发的目标速度，单位：电机轴转/秒，SPEED_READY使用。
+     * 两个字段是有意分开的，方向为-1时符号相反，不要混用：
+     *   velocity_rev_s        用户请求的原值，正负号是关节正方向，
+     *                         应用层提示正转/反转用它；
+     *   velocity_driver_rev_s 乘过配置方向后实际发给驱动器的值，
+     *                         查总线报文或对照驱动器回显时用它。
+     * 方向为+1（默认配置）时两者相等。
+     */
+    float   velocity_rev_s;
+    float   velocity_driver_rev_s;
 } MotorManager_EventInfo;
 
 /* 事件回调。在主循环上下文同步执行，实现里只做非阻塞输出。 */
@@ -135,13 +161,47 @@ typedef struct
     uint8_t  zero_valid;     /* 1=软件零点已设置 */
     uint8_t  axis_state;     /* 驱动器最近一次心跳上报的实际状态 */
     uint32_t axis_error;     /* 驱动器最近一次心跳上报的错误码 */
-    uint8_t  run_requested;  /* 1=软件认为它应在运行；只是请求标记，不是实际状态 */
+    uint8_t  run_requested;  /* 1=软件请求它运行。**只是请求标记，不是运动事实** */
     uint8_t  start_pending;  /* 1=位置或速度启动流程正在推进 */
     uint8_t  stop_pending;   /* 1=停止流程正在等待确认 */
     uint8_t  stop_failed;    /* 1=停止超时未确认，此后只允许重试停止 */
     float    position_rev;   /* 电机轴累计转数 */
-    float    velocity_rev_s; /* 电机轴转/秒 */
-    float    angle_deg;      /* 相对软件零点的输出轴角度，单位：度 */
+    float    velocity_rev_s; /* 电机轴转/秒，这是驱动器反馈回来的实际转速 */
+
+    /* 软件记录的**目标**速度，与上面的velocity_rev_s（实际转速）是两回事：
+     * 一个是"让它转多快"，一个是"它正在转多快"，跑没跑到位要看两个的差。
+     *
+     * 单位都是**电机轴转/秒**（不是输出轴转速：减速比为8时，这里写2表示
+     * 输出轴0.25转/秒，换算到输出轴还要再除以减速比）。两个字段只差方向：
+     *   command_joint_rev_s   按**关节正方向**定的符号，即操作者请求的那个数；
+     *   command_driver_rev_s  按**驱动器方向**，即真正写进CAN报文里的那个数。
+     * 方向配置为-1时两者符号相反，所以不能拿其中一个去比对另一个。
+     *
+     * 语义是"**最后一次确实入队成功的目标**"：
+     *   - 只在速度帧真的发出去了才更新。启动请求被接受时只记"待发送"，
+     *     若队列一直满到总超时，这里保持旧值不动，不会报出没上过总线的速度；
+     *   - 启动流程中途那帧保护性的零速度不算目标，不写进来；
+     *   - **停止之后不清零**，仍保留停机前那次数值——停机发的是IDLE状态命令，
+     *     不是零速度命令，保留历史比抹掉它更容易排查问题；
+     *   - 从未成功下发过目标速度时为0。
+     *
+     * 它不是"当前生效的目标"，更不是"电机在不在转"的答案。要判断运动状态
+     * 得看下面这张表，任何单独一个字段都不够：
+     *
+     *   要判断什么          看什么
+     *   ------------------  --------------------------------------
+     *   软件是否请求运行     run_requested（只是请求标记，不是事实）
+     *   驱动器是否进入闭环   新鲜心跳里的 axis_state
+     *   电机是否实际转动     新鲜的 velocity_rev_s 加上合理的零速阈值
+     *   停止流程是否确认完成  停止确认事件与停止状态（stop_pending/stop_failed）
+     */
+    float    command_joint_rev_s;
+    float    command_driver_rev_s;
+    /* 相对软件零点的输出轴角度，单位：度，已按配置方向换算：
+     *   角度 = 方向 × (电机轴反馈转数 − 软件零点转数) × 360 ÷ 减速比
+     * position_rev保留驱动器原始符号，不因方向配置而改变。
+     */
+    float    angle_deg;
 } MotorManager_Status;
 
 /* 总线诊断副本。只读寄存器，不发送任何帧。 */
@@ -180,7 +240,9 @@ typedef enum
  * ------------------------------------------------------------------ */
 
 /* 初始化：校验入参、启动两条CAN总线、绑定各节点所属总线并清零运行数据。
- * can1对应节点8，can2对应节点1，顺序不可交换。
+ * 用默认配置表："节点8在FDCAN1、节点1在FDCAN2"是配置表写死的映射，
+ * 不是本接口的隐含规则——换一张表这两个节点可以落在别的总线上。
+ * can1始终对应bus_index 0、can2对应bus_index 1，这个顺序不可交换。
  *
  * 就绪语义：只有两条总线都启动成功、节点表全部绑定完成，模块才进入就绪。
  * 任一环节失败（含入参为NULL、总线启动失败）都会保持未就绪，并清空节点表：
@@ -192,6 +254,38 @@ typedef enum
  */
 HAL_StatusTypeDef MotorManager_Init(FDCAN_HandleTypeDef *can1,
                                     FDCAN_HandleTypeDef *can2);
+
+/* 用指定的配置表初始化，can1对应bus_index 0、can2对应bus_index 1。
+ * 这是通用形式，MotorManager_Init等价于传默认配置表g_motor_config。
+ * configs的内存在绑定期间必须保持有效（通常传静态表）。
+ *
+ * 在启动CAN和绑定电机之前先调用MotorConfig_Validate整表校验：
+ * 数量、节点ID范围与唯一性、CAN通道、减速比、方向、角度限位、速度上限。
+ * 任何一项不合法都直接失败、保持未就绪，此时不会start任何CAN总线，
+ * 也不会用越界的bus_index去索引句柄数组。
+ * 失败原因通过MotorManager_GetInitError读取。
+ *
+ * 返回HAL_OK表示已就绪并已按配置完成绑定。
+ */
+HAL_StatusTypeDef MotorManager_InitWithConfig(const MotorConfig *configs,
+                                              uint8_t count,
+                                              FDCAN_HandleTypeDef *can1,
+                                              FDCAN_HandleTypeDef *can2);
+
+/* 读取最近一次初始化失败的配置诊断，供应用层打印。
+ * out_error：MotorConfig_Error，出参可为NULL。
+ * out_index：出错配置项的下标，出参可为NULL。
+ *
+ * 返回1：上次初始化是被配置校验挡下的，两个出参已填好；
+ *        此时模块保持未就绪，也没启动任何CAN总线。
+ * 返回0：没有配置错误——要么上次初始化本来就成功（或还没调用过），
+ *        要么失败在别处（总线句柄为NULL、CAN启动失败）。
+ *        调用方应先看MotorManager_IsReady()再决定要不要报错，
+ *        不能把"返回0"当成初始化成功。
+ * 同步、只读，不改变任何状态。
+ */
+uint8_t MotorManager_GetInitError(MotorConfig_Error *out_error,
+                                  uint8_t *out_index);
 
 /* 主循环调度：接收CAN反馈、推进启停状态机、监测运行期异常。
  * 每次调用最多推进一步，不使用HAL_Delay，不阻塞。
@@ -276,14 +370,24 @@ MotorManager_Result MotorManager_GetBusStatus(uint8_t bus_index,
 MotorManager_Result MotorManager_StartPosition(uint8_t node_id);
 
 /* 速度模式启动或运行中调速。
- * velocity_rev_s：目标速度，单位电机轴转/秒，正为正向、负为反向。
+ * velocity_rev_s：目标速度，单位仍是电机轴转/秒（本次不改变单位），
+ * 但**正负号按配置后的关节正方向解释**：正数表示关节正方向运动。
+ * 下发前本模块会乘上配置方向，驱动器收到的始终是电机轴方向的值。
+ * 方向为+1（默认配置）时与拆分前完全一致。
  *
- * 受理条件：模块已就绪、节点已配置、速度是有限数、停止已确认、
+ * 受理条件：模块已就绪、节点已配置、速度是有限数、
+ * 绝对值不超过该电机配置的max_velocity_rev_s、停止已确认、
  * 位置模式未占用、没有启动流程在推进、心跳在线、驱动器无锁存错误。
+ * 超过上限返回MOTOR_MGR_REJECTED_SPEED_LIMIT，不静默截断，
+ * 也不会下发任何速度帧。
  * 失联时既不能启动也不能调速：驱动器状态未知，返回MOTOR_MGR_REJECTED_OFFLINE。
  * 位置模式占用中会被拒绝（需先请求停止）。
  * 已经在该模式下运行时只更新速度并同步返回MOTOR_MGR_ACCEPTED_UPDATED；
  * 否则登记启动流程，异步进度见SPEED_READY / SPEED_START_* 事件。
+ *
+ * SPEED_READY事件里的velocity_rev_s同样是这个关节方向的数，
+ * 不会因为配置方向为-1就回报成相反数；驱动器实际收到的值在
+ * velocity_driver_rev_s里，详见MotorManager_EventInfo的说明。
  */
 MotorManager_Result MotorManager_StartVelocity(uint8_t node_id,
                                                float velocity_rev_s);
@@ -298,9 +402,15 @@ MotorManager_Result MotorManager_StartVelocity(uint8_t node_id,
 MotorManager_Result MotorManager_SetZero(uint8_t node_id);
 
 /* 发送单台电机的绝对位置目标。
- * angle_deg：相对软件零点的目标角度，单位度，本阶段限制在±30°以内。
+ * angle_deg：相对软件零点的目标角度，单位度。上下限取该电机配置表里的
+ * min_angle_deg/max_angle_deg（默认配置是±30°），超出即拒绝。
+ *
+ * 换算按配置方向进行，方向同时作用于目标与反馈：
+ *   电机轴位置目标 = 软件零点转数 + 方向 × 输出轴目标角度 × 减速比 ÷ 360
+ * 所以方向为-1时，正的角度目标对应电机轴向负方向走。
+ *
  * 受理条件：已按P进入位置保持、控制确已闭环、反馈新鲜、已设零点、
- * 减速比有效、换算后的目标为有限数。全部通过才会实际发送。
+ * 减速比有效、目标在限位内、换算后的目标为有限数。全部通过才会实际发送。
  * 返回MOTOR_MGR_ACCEPTED_SENT表示目标帧已入队，不代表电机已到位；
  * 返回TX_BUSY表示队列满、本帧没发出去，需要重发。
  */

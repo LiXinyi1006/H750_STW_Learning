@@ -9,7 +9,16 @@
 #include <ctype.h>  /* isspace：判断空格和换行等字符 */
 #include <errno.h>  /* 检查数字转换是否超出范围 */
 
+/* 单字符命令（S/R/X/Z/P/+/-/0）不带ID时操作哪台电机。
+ * 这是本层的输入习惯，不是电机配置：节点ID、通道、减速比等在
+ * motor_config.c里，这里写死一个默认值不影响配置表的权威性。
+ */
 #define DEFAULT_NODE_ID       8U
+
+/* S/R使用的固定速度。它必须不超过配置表里的max_velocity_rev_s，
+ * 否则管理模块会以MOTOR_MGR_REJECTED_SPEED_LIMIT拒绝，S/R就再也起不来。
+ * 当前两者都是3转/秒，正好等于上限（判定是"大于上限才拒绝"）。
+ */
 #define TEST_SPEED_REV_S      3.0f
 #define PRINT_PERIOD_MS       1000U
 
@@ -73,7 +82,9 @@ static const char *TargetRejectText(MotorManager_Result result)
         case MOTOR_MGR_REJECTED_NEEDS_P:      return "SEND P FIRST\r\n";
         case MOTOR_MGR_REJECTED_NOT_READY:    return "POSITION CONTROL NOT READY\r\n";
         case MOTOR_MGR_REJECTED_NO_FEEDBACK:  return "NO FRESH POSITION\r\n";
-        case MOTOR_MGR_REJECTED_RANGE:        return "TARGET OUT OF TEST RANGE\r\n";
+        /* 角度限位来自该电机的固定配置，不再是一个全局测试常量 */
+        case MOTOR_MGR_REJECTED_RANGE:        return "TARGET OUT OF ANGLE LIMIT\r\n";
+        case MOTOR_MGR_REJECTED_SPEED_LIMIT:  return "SPEED OVER CONFIG LIMIT\r\n";
         case MOTOR_MGR_REJECTED_CONFIG:       return "INVALID MOTOR CONFIG\r\n";
         case MOTOR_MGR_REJECTED_TARGET:       return "INVALID POSITION TARGET\r\n";
         case MOTOR_MGR_REJECTED_OFFLINE:      return "OFFLINE: NO FRESH HEARTBEAT\r\n";
@@ -173,6 +184,11 @@ static void PrintStartVelocityResult(uint8_t node_id,
             Motor_Print(node_id, "AXIS ERROR: SEND X FIRST\r\n");
             break;
 
+        /* 超过该电机配置的速度上限：一帧没发，必须说清楚是没执行而不是没生效 */
+        case MOTOR_MGR_REJECTED_SPEED_LIMIT:
+            Motor_Print(node_id, "SPEED OVER CONFIG LIMIT: NOT SENT\r\n");
+            break;
+
         /* 失联时启停都不允许：驱动器状态未知 */
         case MOTOR_MGR_REJECTED_OFFLINE:
             Motor_Print(node_id, "OFFLINE: NO FRESH HEARTBEAT\r\n");
@@ -248,6 +264,17 @@ static void PrintStopRequestResult(uint8_t node_id,
  * 这里只做非阻塞输出，不再回调管理模块的控制接口。
  * ------------------------------------------------------------------ */
 
+/* 启动超时的两个原因分开说：总超时表示整条启动流程被取消（队列一直满、
+ * 或步骤之间耗得太久），闭环确认超时则指向驱动器没有进入闭环。
+ * 两者的处置不同，混成一句"START TIMEOUT"操作者分不清该查哪里。
+ */
+static const char *StartTimeoutText(MotorManager_AbortReason reason)
+{
+    if (reason == MOTOR_MGR_ABORT_TOTAL_TIMEOUT)
+        return "START TIMEOUT: OVERALL, CANCELLED, STOPPING\r\n";
+    return "START TIMEOUT: CLOSED LOOP NOT CONFIRMED\r\n";
+}
+
 static void OnManagerEvent(MotorManager_Event event,
                            const MotorManager_EventInfo *info,
                            void *user)
@@ -269,7 +296,7 @@ static void OnManagerEvent(MotorManager_Event event,
             break;
 
         case MOTOR_MGR_EVENT_POSITION_START_TIMEOUT:
-            Motor_Print(id, "START TIMEOUT\r\n");
+            Motor_Print(id, StartTimeoutText(info->abort_reason));
             break;
 
         case MOTOR_MGR_EVENT_POSITION_START_TX_FAIL:
@@ -288,7 +315,7 @@ static void OnManagerEvent(MotorManager_Event event,
             break;
 
         case MOTOR_MGR_EVENT_SPEED_START_TIMEOUT:
-            Motor_Print(id, "SPEED START TIMEOUT\r\n");
+            Motor_Print(id, StartTimeoutText(info->abort_reason));
             break;
 
         case MOTOR_MGR_EVENT_SPEED_START_TX_FAIL:
@@ -296,7 +323,10 @@ static void OnManagerEvent(MotorManager_Event event,
             break;
 
         case MOTOR_MGR_EVENT_SPEED_READY:
-            /* 走到这里才说明驱动器已确认闭环，目标速度也确实发出去了 */
+            /* 走到这里才说明驱动器已确认闭环，目标速度也确实发出去了。
+             * 这里报的是操作者请求的关节方向——配置方向为-1时，
+             * 驱动器收到的其实是相反的符号，所以不能拿报文里的值来提示正反转。
+             */
             Motor_Print(id, info->velocity_rev_s >= 0.0f
                         ? "MOTOR FORWARD\r\n" : "MOTOR REVERSE\r\n");
             break;
@@ -964,6 +994,64 @@ static void ProcessUartByte(uint8_t byte)
     uart_line[uart_line_length++] = (char)byte;
 }
 
+/* ------------------------------------------------------------------
+ * 初始化失败的诊断
+ * ------------------------------------------------------------------ */
+
+/* 配置错误的措辞。管理模块只回类型和下标，这里负责翻译成人能读的文字。 */
+static const char *InitErrorText(MotorConfig_Error error)
+{
+    switch (error)
+    {
+        case MOTOR_CONFIG_ERR_NULL:      return "CONFIG TABLE IS NULL";
+        case MOTOR_CONFIG_ERR_COUNT:     return "NODE COUNT OUT OF 1..8";
+        case MOTOR_CONFIG_ERR_NODE_ID:   return "NODE ID OUT OF RANGE";
+        case MOTOR_CONFIG_ERR_NODE_DUP:  return "DUPLICATE NODE ID";
+        case MOTOR_CONFIG_ERR_BUS:       return "INVALID CAN BUS INDEX";
+        case MOTOR_CONFIG_ERR_GEAR:      return "GEAR RATIO NOT FINITE POSITIVE";
+        case MOTOR_CONFIG_ERR_DIRECTION: return "DIRECTION NOT +1 OR -1";
+        case MOTOR_CONFIG_ERR_ANGLE:     return "ANGLE LIMITS INVALID";
+        case MOTOR_CONFIG_ERR_VELOCITY:  return "SPEED LIMIT NOT FINITE POSITIVE";
+        default:                         return "UNKNOWN CONFIG ERROR";
+    }
+}
+
+/* 打印初始化失败的结构化诊断，并在返回前把队列发出去。
+ *
+ * 为什么这里要等：main在MotorTest_Init返回HAL_ERROR后会进Error_Handler，
+ * 那里第一件事是__disable_irq，而本工程的串口发送完全由中断驱动，
+ * 中断一关，刚排进队列的字节就永远发不出来了——诊断等于没打。
+ * 所以只能在这里有限度地等发送排空。这是条致命路径，卡住的时间换的是
+ * 一条能看清原因的报错；200ms对115200下的几十字节绰绰有余。
+ */
+static void PrintInitError(void)
+{
+    MotorConfig_Error error = MOTOR_CONFIG_OK;
+    uint8_t index = 0U;
+    char text[128];
+
+    if (MotorManager_GetInitError(&error, &index) == 0U)
+    {
+        /* 未就绪但不是配置问题：两条总线里至少有一条没启动成功 */
+        UART_Print("MOTOR INIT FAIL: CONFIG OK, CAN START FAILED\r\n");
+    }
+    else
+    {
+        snprintf(text, sizeof(text),
+                 "MOTOR INIT FAIL: %s (CONFIG INDEX %u)\r\n",
+                 InitErrorText(error), (unsigned int)index);
+        UART_Print(text);
+    }
+
+    UART_Print("MOTOR MANAGER NOT READY: NO CAN, NO MOTION\r\n");
+
+    for (uint32_t i = 0U; i < 200U; i++)
+    {
+        BSP_UART_TxTick();
+        HAL_Delay(1U);
+    }
+}
+
 HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can1,
                                  FDCAN_HandleTypeDef *can2,
                                  UART_HandleTypeDef *uart)
@@ -973,8 +1061,10 @@ HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can1,
     /* 先清空就绪标记：初始化成功前MotorTest_Process不运行 */
     test_uart = NULL;
 
-    /* 电机配置表、状态机和CAN收发全部交给管理模块 */
-    if (MotorManager_Init(can1, can2) != HAL_OK) return HAL_ERROR;
+    /* 电机配置表、状态机和CAN收发全部交给管理模块。
+     * 失败原因先留着——要等串口起来才能打印，这里不能立刻返回。
+     */
+    HAL_StatusTypeDef manager_status = MotorManager_Init(can1, can2);
     MotorManager_SetEventCallback(OnManagerEvent, NULL);
 
     test_uart = uart;
@@ -995,6 +1085,16 @@ HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can1,
      * 省掉"改了没生效"和"根本没烧进去"混在一起查。
      */
     UART_Print("BUILD " __DATE__ " " __TIME__ "\r\n");
+
+    /* 管理模块没起来：先打出结构化诊断再失败。
+     * 诊断文字留在本层，管理模块只回错误类型和配置项下标。
+     */
+    if (manager_status != HAL_OK)
+    {
+        PrintInitError();
+        return HAL_ERROR;
+    }
+
     UART_Print("CAN LISTENING\r\n");
     UART_Print(
     "COMMANDS: S=FORWARD R=REVERSE X=IDLE Z=ZERO P=HOLD "

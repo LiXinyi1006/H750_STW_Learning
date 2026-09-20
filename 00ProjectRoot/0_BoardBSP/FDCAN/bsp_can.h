@@ -25,4 +25,16 @@ HAL_StatusTypeDef BSP_CAN_Send(FDCAN_HandleTypeDef *can, uint32_t id,
 /* HAL_BUSY表示当前没有报文；HAL_ERROR也用于拒绝不支持的帧格式。 */
 HAL_StatusTypeDef BSP_CAN_Receive(FDCAN_HandleTypeDef *can, BSP_CAN_Frame *frame);
 
+/* 发送队列是否已经排空：1表示TX FIFO里没有待发帧。
+ * 上层用它判断"之前发出的帧是不是都出去了"，例如停止流程要等
+ * 自己排在前面的闭环请求先离开队列，再去观察后续反馈。
+ *
+ * 和BSP_CAN_Send的关系：Send返回HAL_OK只说明帧进了队列，队列随后
+ * 可能一直是满的；本函数看的就是队列本身，不发送任何帧。
+ * 排空不等于对方收到或执行，更不等于电机已经停下。
+ *
+ * 句柄为NULL时返回0（当成"没有排空"，让上层继续等而不是误判成已完成）。
+ */
+uint8_t BSP_CAN_TxQueueDrained(FDCAN_HandleTypeDef *can);
+
 #endif

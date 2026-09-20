@@ -43,11 +43,24 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 )
 
 # Add sources to executable
+option(MOTOR_MANAGER_SIMTEST
+       "Build the MotorManager simulated-bus test instead of the serial app"
+       OFF)
+
+if(MOTOR_MANAGER_SIMTEST)
+    # 模拟构建用假的板级CAN替换真实实现：假实现一帧都不发，
+    # 这样才能构造"发送队列永远满"而电机完全不动。
+    set(BOARD_CAN_SOURCE 00ProjectRoot/SimTest/bsp_can_sim.c)
+else()
+    set(BOARD_CAN_SOURCE 00ProjectRoot/0_BoardBSP/FDCAN/bsp_can.c)
+endif()
+
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    # 用户代码分层：板级CAN/串口 -> STW设备驱动 -> 电机管理 -> 串口测试应用。
-    00ProjectRoot/0_BoardBSP/FDCAN/bsp_can.c
+    # 用户代码分层：板级CAN/串口 -> STW设备驱动 -> 电机管理 -> 应用入口。
+    ${BOARD_CAN_SOURCE}
     00ProjectRoot/0_BoardBSP/UART/bsp_uart.c
     00ProjectRoot/1_Devices/STW_Motor/stw_motor.c
+    00ProjectRoot/4_Application/MotorManager/motor_config.c
     00ProjectRoot/4_Application/MotorManager/motor_manager.c
 )
 
@@ -73,7 +86,24 @@ option(MOTOR_MANAGER_SELFTEST
        "Build the MotorManager direct-call selftest instead of the serial app"
        OFF)
 
-if(MOTOR_MANAGER_SELFTEST)
+# 两个测试构建都替换应用入口，同时打开会互相覆盖，直接拒绝。
+# 模拟测试还必须换掉板级CAN，更不能和真实固件混编。
+if(MOTOR_MANAGER_SELFTEST AND MOTOR_MANAGER_SIMTEST)
+    message(FATAL_ERROR
+        "MOTOR_MANAGER_SELFTEST and MOTOR_MANAGER_SIMTEST are mutually exclusive")
+endif()
+
+if(MOTOR_MANAGER_SIMTEST)
+    target_sources(${CMAKE_PROJECT_NAME} PRIVATE
+        00ProjectRoot/SimTest/motor_manager_simtest.c
+    )
+    target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
+        00ProjectRoot/SimTest
+    )
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
+        MOTOR_MANAGER_SIMTEST=1
+    )
+elseif(MOTOR_MANAGER_SELFTEST)
     target_sources(${CMAKE_PROJECT_NAME} PRIVATE
         00ProjectRoot/4_Application/MotorManagerSelfTest/motor_manager_selftest.c
     )

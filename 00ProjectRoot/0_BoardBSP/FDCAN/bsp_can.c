@@ -56,6 +56,17 @@ HAL_StatusTypeDef BSP_CAN_Send(FDCAN_HandleTypeDef *can, uint32_t id,
     return HAL_FDCAN_AddMessageToTxFifoQ(can, &header, payload);
 }
 
+uint8_t BSP_CAN_TxQueueDrained(FDCAN_HandleTypeDef *can)
+{
+    /* 未启动时TXFQS读回0，会被误读成"队列满"而永远等不到排空；
+     * 外设没接管也没有待发帧可言，直接按"没排空"返回，让上层等它的超时。
+     */
+    if (can == NULL || can->State != HAL_FDCAN_STATE_BUSY) return 0U;
+
+    return (HAL_FDCAN_GetTxFifoFreeLevel(can) ==
+            can->Init.TxFifoQueueElmtsNbr) ? 1U : 0U;
+}
+
 HAL_StatusTypeDef BSP_CAN_Receive(FDCAN_HandleTypeDef *can, BSP_CAN_Frame *frame)
 {
     if (can == NULL || frame == NULL) return HAL_ERROR;
