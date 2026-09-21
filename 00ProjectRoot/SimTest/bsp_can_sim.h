@@ -62,6 +62,12 @@ void SimCan_SetTxQueueDrained(uint8_t bus_index, uint8_t drained);
 uint8_t SimCan_PushRx(uint8_t bus_index, uint32_t id,
                       const uint8_t *data, uint8_t length);
 
+/* 清空两条总线的接收队列（不清发送记录，那个用SimCan_ClearLog）。
+ * 用例之间队列里可能还压着没取走的帧，会在下一条用例里被取出来当成
+ * 新反馈——比如把"从没出现过的节点"变成已经在线，让保护断言测成假的。
+ */
+void SimCan_ClearRx(void);
+
 /* 发送记录查询。只有BSP_CAN_Send返回HAL_OK的那一次才算accepted——
  * 队列满的帧根本没出去，拿它当"已下发"会把用例测成假的。
  */

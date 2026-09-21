@@ -3,34 +3,115 @@
 
 /* 默认配置表。
  *
- * 与拆分前的行为完全一致：
- *   节点8 → FDCAN1(bus 0)，节点1 → FDCAN2(bus 1)
- *   减速比8.0，方向正向(+1)，位置目标±30°，速度上限3转/秒（就是原来
+ * 2026-09-21按现场给的分配从2条扩到8条：
+ *   节点1–4 → FDCAN1(bus 0)，节点5–8 → FDCAN2(bus 1)
+ *   减速比8.0，方向正向(+1)，位置目标±45°，速度上限3转/秒（就是原来
  *   motor_test.c里的TEST_SPEED_REV_S，单位仍是电机轴转/秒）。
  *
- * 不去预置另外六台电机的占位条目：没有接的电机不应该出现在配置表里，
- * 否则会被当成"已配置但离线"的节点，STATUS里多出一堆不存在的电机，
- * 操作者分不清是没接线还是线断了。要扩到八台时按现场接线补条目。
+ * 角度限位±30°在2026-09-21按现场意见放宽到±45°。这个值同时是位置目标的
+ * 检查边界和速度模式越限保护的触发阈值（见motor_manager.c的SpeedRunTripsLimit），
+ * 两边共用同一处配置，不会各说各话。
+ *
+ * **这次两台的CAN总线互换了**：原来节点8在FDCAN1、节点1在FDCAN2，
+ * 按新分配变成了节点1在FDCAN1、节点8在FDCAN2。接线不跟着改的话，
+ * 现场已有的那两台会直接显示离线——这是本次最容易踩的一处。
+ *
+ * 表里这8条不都是已接的电机。没接的节点没有心跳、状态一直是离线，
+ * 这是预期的；同理，它们的**方向全部按+1填写但没在真机上确认过**，
+ * 左右腿镜像装配时很可能有一半要改成-1。接一台核一台。
+ *
+ * 为什么要预置没接的条目：GROUP要跨8台一次发目标，配置表缺条目就
+ * 连不进"待发队列"，八台的代码路径没法在真机上走。代价是STATUS里会
+ * 多出离线条目——判断依据是"从来没收到过心跳"，与"线断了"用同一套显示，
+ * 区分不了，接线过程中要自己记住接了哪几台。
+ *
+ * 停止流程对"从上线到现在一次都没出现过的节点"不发帧（见
+ * motor_manager.c的ProcessMotorStop）。没有这道保护的话，STOP ALL
+ * 会给不存在的节点发IDLE，而AutoRetransmission开着，一帧大约32次
+ * 重传就能把那条总线打进bus-off。
  */
 const MotorConfig g_motor_config[MOTOR_CONFIG_DEFAULT_COUNT] = {
+    /* ---- FDCAN1：节点1–4 ---- */
     {
-        /* 节点8：FDCAN1 */
-        .node_id           = 8U,
+        /* 节点1：现场已有的一台（原来在FDCAN2） */
+        .node_id           = 1U,
         .bus_index         = 0U,
         .gear_ratio        = 8.0f,
         .direction         = 1.0f,
-        .min_angle_deg     = -30.0f,
-        .max_angle_deg     = 30.0f,
+        .min_angle_deg     = -45.0f,
+        .max_angle_deg     = 45.0f,
         .max_velocity_rev_s = 3.0f
     },
     {
-        /* 节点1：FDCAN2 */
-        .node_id           = 1U,
+        /* 节点2：预留，未确认是否已接线 */
+        .node_id           = 2U,
+        .bus_index         = 0U,
+        .gear_ratio        = 8.0f,
+        .direction         = 1.0f,
+        .min_angle_deg     = -45.0f,
+        .max_angle_deg     = 45.0f,
+        .max_velocity_rev_s = 3.0f
+    },
+    {
+        /* 节点3：预留，未确认是否已接线 */
+        .node_id           = 3U,
+        .bus_index         = 0U,
+        .gear_ratio        = 8.0f,
+        .direction         = 1.0f,
+        .min_angle_deg     = -45.0f,
+        .max_angle_deg     = 45.0f,
+        .max_velocity_rev_s = 3.0f
+    },
+    {
+        /* 节点4：预留，未确认是否已接线 */
+        .node_id           = 4U,
+        .bus_index         = 0U,
+        .gear_ratio        = 8.0f,
+        .direction         = 1.0f,
+        .min_angle_deg     = -45.0f,
+        .max_angle_deg     = 45.0f,
+        .max_velocity_rev_s = 3.0f
+    },
+
+    /* ---- FDCAN2：节点5–8 ---- */
+    {
+        /* 节点5：预留，未确认是否已接线 */
+        .node_id           = 5U,
         .bus_index         = 1U,
         .gear_ratio        = 8.0f,
         .direction         = 1.0f,
-        .min_angle_deg     = -30.0f,
-        .max_angle_deg     = 30.0f,
+        .min_angle_deg     = -45.0f,
+        .max_angle_deg     = 45.0f,
+        .max_velocity_rev_s = 3.0f
+    },
+    {
+        /* 节点6：预留，未确认是否已接线 */
+        .node_id           = 6U,
+        .bus_index         = 1U,
+        .gear_ratio        = 8.0f,
+        .direction         = 1.0f,
+        .min_angle_deg     = -45.0f,
+        .max_angle_deg     = 45.0f,
+        .max_velocity_rev_s = 3.0f
+    },
+    {
+        /* 节点7：预留，未确认是否已接线 */
+        .node_id           = 7U,
+        .bus_index         = 1U,
+        .gear_ratio        = 8.0f,
+        .direction         = 1.0f,
+        .min_angle_deg     = -45.0f,
+        .max_angle_deg     = 45.0f,
+        .max_velocity_rev_s = 3.0f
+    },
+    {
+        /* 节点8：现场已有的一台（原来在FDCAN1） */
+        .node_id           = 8U,
+        .bus_index         = 1U,
+        .gear_ratio        = 8.0f,
+        .direction         = 1.0f,
+        .min_angle_deg     = -45.0f,
+        .max_angle_deg     = 45.0f,
         .max_velocity_rev_s = 3.0f
     }
 };

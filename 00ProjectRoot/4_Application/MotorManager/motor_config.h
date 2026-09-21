@@ -85,14 +85,21 @@ MotorConfig_Error MotorConfig_Validate(const MotorConfig *configs,
                                        uint8_t count,
                                        uint8_t *out_index);
 
-/* 默认配置表：节点8在FDCAN1、节点1在FDCAN2，减速比8、方向正向、
- * 位置目标±30°、速度上限3转/秒。
- * 只描述实际存在的两台电机，不预置占位条目、不自动分配节点ID；
- * 扩展到八台时按现场实际接线逐条补进来即可。
+/* 默认配置表：节点1–4在FDCAN1、节点5–8在FDCAN2，减速比8、方向正向、
+ * 位置目标±45°、速度上限3转/秒。
+ * 角度限位同时是位置目标的拒绝边界和速度模式越限保护的触发阈值，
+ * 改这一个值两处一起生效。
+ *
+ * 2026-09-21按现场给的节点号与总线分配从2条扩到8条。
+ * 注意这次两台的**总线都变了**：节点8由FDCAN1改到FDCAN2、
+ * 节点1由FDCAN2改到FDCAN1，接线要跟着改，否则已有的两台会直接显示离线。
+ *
+ * 表里8条不都代表已接的电机。没接的节点没有心跳、状态一直是离线，
+ * 这是预期的；方向那几台也还没在真机上确认过，接上后要逐台核对。
  */
 extern const MotorConfig g_motor_config[];
 
 /* 默认配置表的条目数 */
-#define MOTOR_CONFIG_DEFAULT_COUNT 2U
+#define MOTOR_CONFIG_DEFAULT_COUNT 8U
 
 #endif

@@ -30,6 +30,19 @@
  * 队列满重试和步骤切换都不会刷新它。超时后取消启动、走现有停止流程，
  * 并以MOTOR_MGR_ABORT_TOTAL_TIMEOUT通过事件回调报告原因。
  * 闭环确认阶段另有独立的1500ms阶段性超时，两者同时生效。
+ *
+ * 运行期有两道自动保护，触发后都走完整的停止流程，并且都要人工重新启动：
+ *   - 速度模式越限：输出轴角度越过该电机的配置限位，而且当前速度命令
+ *     还在把它往限位外推（已经越限、正在往回走的不会被打断）；
+ *   - 主机链路超时：上位机超过设定时间没有发来任何命令。
+ * 两道保护都只上报事件、只登记停止，不做任何自动恢复——保护停机之后
+ * 必须由操作者确认现场再启动。
+ *
+ * 位置模式另有到位跟踪：显式下发的目标会被跟到"在容差内且停稳"为止，
+ * 超时未到和被外力推走都通过事件上报。这三个事件**只报不做**，
+ * 与上面两道保护的"报完就停"正好相反，原因见MotorManager_Status里
+ * position_arrived那段。容差、稳多久、超时多久都是本模块的固定参数，
+ * 不对外开放配置——现场要改就改motor_manager.c顶部的具名常量。
  */
 
 /* 配置表容量上限，应用层用它给"一次涉及多台电机"的数组定长。 */
@@ -74,6 +87,7 @@ typedef enum
     MOTOR_MGR_REJECTED_TARGET,        /* 换算后的目标不是有限数 */
     MOTOR_MGR_REJECTED_TX_BUSY,       /* CAN发送队列满，本帧没发出去，可重发 */
     MOTOR_MGR_REJECTED_TX_ERROR,      /* CAN发送失败，重发不会成功 */
+    MOTOR_MGR_REJECTED_GROUP_BUSY,    /* 上一组GROUP目标还在发送中，先等它结束 */
 } MotorManager_Result;
 
 /* 启动流程被取消的原因。
@@ -123,6 +137,60 @@ typedef enum
 
     /* 运行期监测 */
     MOTOR_MGR_EVENT_RUN_RELEASED,           /* 与驱动器脱节，软件释放运行标记 */
+
+    /* 运行期保护：两者都已自动登记停止流程，事件只说明"为什么"。
+     * 看到这两个事件之后，紧接着还会收到STOP_SCHEDULED/STOP_ALREADY_PENDING，
+     * 停止是否真的完成仍然只看IDLE_CONFIRMED。
+     */
+    MOTOR_MGR_EVENT_SPEED_LIMIT_TRIPPED,    /* 速度模式越限，已自动请求停止 */
+    MOTOR_MGR_EVENT_HOST_LOST,              /* 主机链路超时，已自动请求停止 */
+
+    /* 到位跟踪。只对应用层显式下发的目标有效，见MotorManager_SetPosition。
+     *
+     * 三个事件都**不改变任何控制状态**：位置模式下驱动器本来就在顶着目标
+     * 主动纠偏，软件在这里停机只会把关节变软，正好放掉一个还在工作的闭环。
+     * 报给上位机、由它决定怎么办，是这一层唯一该做的事。
+     *
+     * 一次目标最多报一条REACHED；报过之后若被外力推出容差带，再报一条
+     * DEPARTED，回到容差带内则重新报REACHED（两者阈值不同，不会来回抖）。
+     * NOT_REACHED在同一个目标上只报一次，且**不中止跟踪**——
+     * 超时说明"还没到"，不代表"不会到了"，之后真到了仍然报REACHED。
+     */
+    MOTOR_MGR_EVENT_POSITION_REACHED,       /* 目标已到达并停稳 */
+    MOTOR_MGR_EVENT_POSITION_NOT_REACHED,   /* 超时仍未到达，驱动器仍在尝试 */
+    MOTOR_MGR_EVENT_POSITION_DEPARTED,      /* 到位后又被外力推出容差带 */
+
+    /* ---- 整组目标的发送进度 ----
+     * 只回答"帧有没有发出去"，不回答电机有没有到位——到位由上面三个
+     * POSITION_*事件逐台报。两者分开是因为它们的时间尺度差得很远：
+     * 整组的帧十几毫秒就发完了，到位要几秒。
+     */
+    MOTOR_MGR_EVENT_GROUP_SENT,             /* 整组目标已全部入队 */
+    MOTOR_MGR_EVENT_GROUP_INCOMPLETE,       /* 有目标没能入队，到此为止，剩余不再尝试 */
+
+    /* 节点健康。这一组与运行状态无关：**空闲的电机掉线照样报**。
+     *
+     * 之前只有MonitorRunning在盯着心跳和错误，而它只在run_requested非0时跑，
+     * 所以一台停着的电机拔了线、或者锁存了一个错误码，串口上一点动静都没有。
+     * 对上位机来说"这台电机还在不在"和"它转得对不对"是两件事，必须都能收到。
+     *
+     * NODE_OFFLINE / NODE_ONLINE 是**边沿**事件，只在状态翻转的那一轮报一次，
+     * 不会每轮刷屏。ONLINE同时覆盖"首次上线"和"掉线后回来"两种情况，
+     * 靠zero_valid区分：为0表示这个节点的零点已经作废，用之前必须先按Z。
+     *
+     * AXIS_ERROR 在错误码**新出现或发生变化**时报，带着新的错误码；
+     * 同一个码持续上报不会反复触发。它只上报，**不清除驱动器错误、不改任何状态**
+     * （要清错误走MotorManager_DiagClearErrors）。
+     *
+     * FEEDBACK_LOST 是心跳正常、位置帧却断了（驱动器还在说话，只是不再报位置）。
+     * 这种情况下越限保护会失明——SpeedRunTripsLimit拿不到新鲜反馈就直接不判。
+     * 所以**速度模式**下它会登记停止流程（和另两道保护一样），
+     * **位置模式**下只上报：那时驱动器自己闭环顶着目标，限位保护本来就不参与。
+     */
+    MOTOR_MGR_EVENT_NODE_OFFLINE,           /* 心跳超时，节点失联；零点已作废 */
+    MOTOR_MGR_EVENT_NODE_ONLINE,            /* 收到心跳（首次上线或掉线后回来） */
+    MOTOR_MGR_EVENT_AXIS_ERROR,             /* 驱动器上报了新的错误码 */
+    MOTOR_MGR_EVENT_FEEDBACK_LOST,          /* 位置反馈超时；速度模式下已登记停止 */
 } MotorManager_Event;
 
 /* 事件负载。未使用到的字段一律为0。 */
@@ -132,6 +200,18 @@ typedef struct
     uint8_t abort_reason;    /* MotorManager_AbortReason，启动取消事件使用 */
     uint8_t release_reason;  /* MotorManager_ReleaseReason，运行释放事件使用 */
     uint8_t last_axis_state; /* 最后已知的驱动器状态，RUN_RELEASED使用 */
+
+    /* NODE_OFFLINE / NODE_ONLINE使用：**事件发生之后**该节点的零点是否仍然有效。
+     * 掉线会把零点作废，所以OFFLINE事件里它是0；ONLINE事件里它为0表示
+     * "这个节点回来了，但零点已经没了，用之前必须先按Z"。其它事件保持0。
+     */
+    uint8_t zero_valid;
+
+    /* AXIS_ERROR使用：驱动器心跳里上报的错误码，就是一个uint32。
+     * 它是个位掩码/枚举混合体，含义查驱动器手册，管理层不解释它，
+     * 只负责把变化传出去。
+     */
+    uint32_t axis_error;
 
     /* 已下发的目标速度，单位：电机轴转/秒，SPEED_READY使用。
      * 两个字段是有意分开的，方向为-1时符号相反，不要混用：
@@ -143,6 +223,33 @@ typedef struct
      */
     float   velocity_rev_s;
     float   velocity_driver_rev_s;
+
+    /* 事件发生那一刻的关节角度，单位：度，相对软件零点。是当时的快照，
+     * 不是当前值。SPEED_LIMIT_TRIPPED用它说明越了多少；HOST_LOST用它记录
+     * 失联时的姿态；三个到位事件用它说明"报的时候人到底在哪儿"。
+     */
+    float   angle_deg;
+
+    /* 只有到位事件用它：这次下发的目标角度，单位：度，关节方向。
+     * 和angle_deg一起看才知道偏了多少、往哪边偏。其它事件恒为0。
+     */
+    float   target_angle_deg;
+
+    /* GROUP_SENT / GROUP_INCOMPLETE使用：本组目标总数与已成功入队的帧数。
+     * INCOMPLETE时group_sent < group_total，差额就是没发出去的台数；
+     * 卡在哪一台看node_id，为什么卡住看reject_reason。其它事件恒为0。
+     *
+     * 注意INCOMPLETE**不代表已经发出去的那几台会停下来**——它们照常执行
+     * 自己的目标。要不要整组收场由主机决定（STOP ALL或逐台重发），
+     * 管理层只负责把"发到哪儿了"说清楚。
+     */
+    uint8_t group_sent;
+    uint8_t group_total;
+
+    /* GROUP_INCOMPLETE使用：卡住那一台的拒绝原因，取值同MotorManager_Result。
+     * 用uint8_t而不是枚举类型，是为了不把控制接口的返回码类型拖进事件负载里。
+     */
+    uint8_t reject_reason;
 } MotorManager_EventInfo;
 
 /* 事件回调。在主循环上下文同步执行，实现里只做非阻塞输出。 */
@@ -202,6 +309,28 @@ typedef struct
      * position_rev保留驱动器原始符号，不因方向配置而改变。
      */
     float    angle_deg;
+
+    /* ---- 到位跟踪 ----
+     *
+     * 只跟踪应用层显式下发的目标（SetPosition / SetGroupPositions）。
+     * 按P进入位置保持时驱动器也会收到一帧目标，但那是"就待在这儿"、
+     * 不是"去那儿"，所以不跟踪——跟了的话每次P都会立刻报一次到位。
+     *
+     * 上位机问的四件事靠这几个字段回答：
+     *   已发送   SetPosition返回ACCEPTED_SENT，或GROUP的sent_count
+     *   执行中   position_commanded为1、position_arrived为0
+     *   已到位   position_arrived为1
+     *   失败     收到NOT_REACHED事件，此时position_arrived仍为0
+     *
+     * position_arrived只说明"软件判定它到位了"。**判定依据是反馈角度和
+     * 驱动器报的转速，不是驱动器自己声明的"到位"标志**——这套协议的
+     * 心跳里没有那个东西。所以它受反馈新鲜度和编码器可信度约束，
+     * 反馈一陈旧就停止判定（见motor_manager.c的MonitorArrival）。
+     */
+    uint8_t  position_commanded;  /* 1=有未完成的目标正在跟踪 */
+    uint8_t  position_arrived;    /* 1=已到位（在容差内且停稳） */
+    float    position_target_deg; /* 最近一次成功下发的目标，度，关节方向 */
+    float    position_error_deg;  /* 当前角度与目标的差，度。无目标时为0 */
 } MotorManager_Status;
 
 /* 总线诊断副本。只读寄存器，不发送任何帧。 */
@@ -227,12 +356,21 @@ typedef struct
     float   angle_deg; /* 目标角度，单位：度，相对该电机的软件零点 */
 } MotorManager_GroupTarget;
 
-/* GROUP的结果：先整组检查，全部通过才发送。 */
+/* GROUP的结果：先整组检查，全部通过才**开始**发送。
+ *
+ * 返回SENDING只说明受理了，不代表已经发出去：帧是分批发的，由
+ * MotorManager_Process按节拍推进，完成或失败再送事件
+ * （GROUP_SENT / GROUP_INCOMPLETE）。要查中间进度用GroupSendProgress。
+ *
+ * 为什么要分批：发送FIFO只有3格（main.c的TxFifoQueueElmtsNbr），
+ * 1Mbps下排空一帧约110微秒，而连着发下一个目标只要几微秒。
+ * 所以"一口气发完整组"这件事对超过3个目标根本不成立——
+ * 第4帧必定撞上队列满。分批之后八台最多十几毫秒发完。
+ */
 typedef enum
 {
-    MOTOR_MGR_GROUP_SENT_ALL = 0, /* 整组检查通过且全部入队 */
-    MOTOR_MGR_GROUP_REJECTED,     /* 整组检查未通过，一帧未发 */
-    MOTOR_MGR_GROUP_PARTIAL,      /* 检查通过，但中途入队失败，只发出去一部分 */
+    MOTOR_MGR_GROUP_REJECTED = 0, /* 整组检查未通过，一帧未发 */
+    MOTOR_MGR_GROUP_SENDING,      /* 整组检查通过，帧正在按节拍发出 */
 } MotorManager_GroupOutcome;
 
 /* ------------------------------------------------------------------
@@ -377,9 +515,16 @@ MotorManager_Result MotorManager_StartPosition(uint8_t node_id);
  *
  * 受理条件：模块已就绪、节点已配置、速度是有限数、
  * 绝对值不超过该电机配置的max_velocity_rev_s、停止已确认、
- * 位置模式未占用、没有启动流程在推进、心跳在线、驱动器无锁存错误。
+ * 位置模式未占用、没有启动流程在推进、心跳在线、驱动器无锁存错误、
+ * **已设置软件零点**。
  * 超过上限返回MOTOR_MGR_REJECTED_SPEED_LIMIT，不静默截断，
  * 也不会下发任何速度帧。
+ *
+ * 为什么速度模式也要零点：速度命令没有任何内在边界，驱动器会一直按最后
+ * 一条速度转下去直到收到新命令。软件这边唯一的刹车判据就是"输出轴角度
+ * 越过配置限位"，而角度是相对软件零点算的——没有零点就没有可信角度，
+ * 限位保护形同虚设。未设零点返回MOTOR_MGR_REJECTED_NO_ZERO。
+ * 位置模式本来就有这个前提，这里只是拉齐。
  * 失联时既不能启动也不能调速：驱动器状态未知，返回MOTOR_MGR_REJECTED_OFFLINE。
  * 位置模式占用中会被拒绝（需先请求停止）。
  * 已经在该模式下运行时只更新速度并同步返回MOTOR_MGR_ACCEPTED_UPDATED；
@@ -403,7 +548,7 @@ MotorManager_Result MotorManager_SetZero(uint8_t node_id);
 
 /* 发送单台电机的绝对位置目标。
  * angle_deg：相对软件零点的目标角度，单位度。上下限取该电机配置表里的
- * min_angle_deg/max_angle_deg（默认配置是±30°），超出即拒绝。
+ * min_angle_deg/max_angle_deg（默认配置是±45°），超出即拒绝。
  *
  * 换算按配置方向进行，方向同时作用于目标与反馈：
  *   电机轴位置目标 = 软件零点转数 + 方向 × 输出轴目标角度 × 减速比 ÷ 360
@@ -413,6 +558,19 @@ MotorManager_Result MotorManager_SetZero(uint8_t node_id);
  * 减速比有效、目标在限位内、换算后的目标为有限数。全部通过才会实际发送。
  * 返回MOTOR_MGR_ACCEPTED_SENT表示目标帧已入队，不代表电机已到位；
  * 返回TX_BUSY表示队列满、本帧没发出去，需要重发。
+ *
+ * **只有返回ACCEPTED_SENT时才登记到位跟踪**：帧没发出去就没有目标可言，
+ * 跟着等一个驱动器根本不知道的目标，三秒后必定报一条假超时。
+ *
+ * 登记之后本模块会一直跟到出结果为止：
+ *   到位    → POSITION_REACHED
+ *   超时未到 → POSITION_NOT_REACHED（驱动器仍在尝试，跟踪不中止）
+ *   到位后又偏出去 → POSITION_DEPARTED
+ * 停止流程一登记、或位置模式本身结束，跟踪立即作废——那之后电机是被
+ * 命令停下的，再报"没到位"没有意义。
+ *
+ * 新目标顶掉旧目标：旧目标若还没到，不会补报一条NOT_REACHED。
+ * 操作者已经改主意了，再报上一个目标没到只是噪声。
  */
 MotorManager_Result MotorManager_SetPosition(uint8_t node_id, float angle_deg);
 
@@ -428,11 +586,17 @@ MotorManager_Result MotorManager_SetPosition(uint8_t node_id, float angle_deg);
  *   2) 对整组做与MotorManager_SetPosition完全相同的检查，
  *      任意一台不通过就一台都不发。
  *
- * 返回MOTOR_MGR_GROUP_REJECTED时，fail_reason/fail_index给出第一台不通过的
- * 原因和下标，sent_count必定为0；
- * 返回MOTOR_MGR_GROUP_PARTIAL时，它们给出入队失败的那一台及
- * 原因，sent_count给出实际入队的帧数，之前已入队的帧无法撤回。
- * 三个出参都可以传NULL。CAN发送不是原子操作。
+ * 返回MOTOR_MGR_GROUP_REJECTED时，整组一帧未发，fail_reason/fail_index给出
+ * 第一台不通过的原因和下标，sent_count必定为0。
+ * 返回MOTOR_MGR_GROUP_SENDING时，整组已受理、帧将按节拍陆续发出，
+ * 三个出参分别是0/0/0——此时**还没有任何一帧出去**，所以没有失败可报，
+ * 进度要看GroupSendProgress，结果要看GROUP_SENT/GROUP_INCOMPLETE事件。
+ *
+ * 同一时刻只受理一组。上一组还在发时再次调用返回
+ * fail_reason=MOTOR_MGR_REJECTED_GROUP_BUSY，不影响正在进行的那一组。
+ *
+ * 三个出参都可以传NULL。CAN发送不是原子操作：中途失败时，
+ * 之前已经入队的帧无法撤回，那些电机照常执行自己的目标。
  */
 MotorManager_GroupOutcome MotorManager_SetGroupPositions(
     const MotorManager_GroupTarget *targets,
@@ -440,6 +604,17 @@ MotorManager_GroupOutcome MotorManager_SetGroupPositions(
     MotorManager_Result *fail_reason,
     uint8_t *fail_index,
     uint8_t *sent_count);
+
+/* 查询当前这一组GROUP的发送进度。
+ * sent/total给出已入队的帧数和本组目标总数，两个出参都可以传NULL。
+ * 返回1表示此刻有一组正在发送（sent < total），返回0表示没有在发的组。
+ * 同步、只读、不发送任何CAN帧，可以在主循环里随便调。
+ *
+ * 它回答的是"整组命令执行中"这半句，和MotorManager_Status里
+ * position_commanded/position_arrived回答的"这一台到没到位"是两件事：
+ * 帧发完（GROUP_SENT）远早于电机到位（POSITION_REACHED）。
+ */
+uint8_t MotorManager_GroupSendProgress(uint8_t *sent, uint8_t *total);
 
 /* 请求退出闭环并停止。
  * 会把该节点尚未完成的启动步骤一并取消，避免停止之后又被重新开起来。
@@ -461,6 +636,45 @@ MotorManager_Result MotorManager_RequestStop(uint8_t node_id);
  * 同步接口，异步结果同样只看事件。
  */
 uint8_t MotorManager_RequestStopAll(void);
+
+/* ------------------------------------------------------------------
+ * 主机链路看门狗
+ *
+ * 驱动器会一直保持最后收到的那条速度命令，直到收到新的为止——这是协议
+ * 决定的，不是缺陷。所以上位机一旦不说话了（进程崩溃、线掉了、发到一半
+ * 停了），电机就会按最后的速度一直转下去，没有任何东西会拦它。
+ *
+ * 本组接口让管理层自己盯着这条链路：应用层每收到一条主机命令就喂一次狗，
+ * 超时之后对每台还在运行的电机自动登记停止流程，并送HOST_LOST事件。
+ *
+ * 为什么放在管理层而不是串口层：保护动作要用的是这里的启停状态机
+ * （RequestStop、停止确认、run_requested），放在串口层就得把这些再实现一遍；
+ * 而且以后换成Jetson的二进制协议时，保护逻辑一行都不用改，只换喂狗的人。
+ * 管理层仍然不认识UART——它只知道"有人喂过狗"和"多久没喂了"。
+ *
+ * 默认**不启用**（超时为0），因为当前的主机就是串口终端：手动敲一条命令后
+ * 就不再输入了，若默认启用，每次速度启动都会在半秒后被自己停掉。
+ * 接Jetson时应当启用，并把"按固定频率发的心跳命令也要喂狗"写进协议。
+ * ------------------------------------------------------------------ */
+
+/* 设置主机失联超时，单位ms。传0表示不启用。
+ * 建议Jetson链路取500ms：比CAN心跳超时(1000ms)更紧，因为主机链路是
+ * 主动轮询的，静默本身就说明有问题。
+ *
+ * 每次调用都会把计时重新开始，所以"启用"这个动作本身不会被立刻判定为超时。
+ * 未就绪时也接受设置，值会保留到Init之后生效。同步、不发送任何CAN帧。
+ */
+void MotorManager_SetHostTimeout(uint32_t timeout_ms);
+
+/* 读取当前的主机失联超时，单位ms，0表示未启用。同步、只读。 */
+uint32_t MotorManager_GetHostTimeout(void);
+
+/* 喂狗：告诉管理层"主机还活着"。
+ * 应用层应当在每收到一条完整的主机命令后调用一次，包括那些因为参数非法
+ * 而被拒绝的命令——链路是通的，这一点比命令本身对不对更重要。
+ * 只有在超时设为非0时才有意义。同步、不发送任何CAN帧。
+ */
+void MotorManager_NotifyHostAlive(void);
 
 /* ------------------------------------------------------------------
  * 诊断接口

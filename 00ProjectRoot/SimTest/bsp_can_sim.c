@@ -126,6 +126,12 @@ uint8_t SimCan_PushRx(uint8_t bus_index, uint32_t id,
     return 1U;
 }
 
+void SimCan_ClearRx(void)
+{
+    /* 头和尾一起归零即可，count=0时两个下标指向哪都一样 */
+    memset(rx_queues, 0, sizeof(rx_queues));
+}
+
 uint32_t SimCan_TxAcceptedCount(void)
 {
     return log_count;

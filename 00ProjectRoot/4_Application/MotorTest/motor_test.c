@@ -90,6 +90,7 @@ static const char *TargetRejectText(MotorManager_Result result)
         case MOTOR_MGR_REJECTED_OFFLINE:      return "OFFLINE: NO FRESH HEARTBEAT\r\n";
         case MOTOR_MGR_REJECTED_NODE:         return "NODE NOT CONFIGURED\r\n";
         case MOTOR_MGR_REJECTED_DUPLICATE:    return "DUPLICATE NODE IN GROUP\r\n";
+        case MOTOR_MGR_REJECTED_GROUP_BUSY:   return "PREVIOUS GROUP STILL SENDING\r\n";
         case MOTOR_MGR_REJECTED_NOT_INIT:     return "MOTOR MANAGER NOT READY\r\n";
         default:                              return "TARGET REJECTED\r\n";
     }
@@ -194,6 +195,13 @@ static void PrintStartVelocityResult(uint8_t node_id,
             Motor_Print(node_id, "OFFLINE: NO FRESH HEARTBEAT\r\n");
             break;
 
+        /* 速度模式也要先有零点：没有零点就没有可信角度，越限保护是瞎的。
+         * 提示里直接给出下一步动作，否则操作者只会看到"被拒绝"。
+         */
+        case MOTOR_MGR_REJECTED_NO_ZERO:
+            Motor_Print(node_id, "NO ZERO: SEND Z FIRST\r\n");
+            break;
+
         /* 队列满说明新速度没发出去，电机仍按旧速度转，必须说清楚 */
         case MOTOR_MGR_REJECTED_TX_BUSY:
             Motor_Print(node_id, "MOTOR TX QUEUE FULL: RESEND\r\n");
@@ -273,6 +281,24 @@ static const char *StartTimeoutText(MotorManager_AbortReason reason)
     if (reason == MOTOR_MGR_ABORT_TOTAL_TIMEOUT)
         return "START TIMEOUT: OVERALL, CANCELLED, STOPPING\r\n";
     return "START TIMEOUT: CLOSED LOOP NOT CONFIRMED\r\n";
+}
+
+/* 角度文本。保护事件带的可能是NAN——触发时算不出可信角度（没反馈、
+ * 位置不是有限数、减速比非法）。直接%f会打印出"nan"或"-nan"，
+ * 看起来像个数值；这里换成n/a，和STATUS里"NO POSITION"是一个意思。
+ * 缓冲由调用方给：本层没有跨调用保存的东西，不留隐藏状态。
+ */
+static const char *AngleText(float angle_deg, char *buf, size_t len)
+{
+    if (!isfinite(angle_deg))
+    {
+        snprintf(buf, len, "n/a");
+    }
+    else
+    {
+        snprintf(buf, len, "%.2f deg", (double)angle_deg);
+    }
+    return buf;
 }
 
 static void OnManagerEvent(MotorManager_Event event,
@@ -380,6 +406,179 @@ static void OnManagerEvent(MotorManager_Event event,
             break;
         }
 
+        /* 两道自动保护。事件本身只说"为什么停"，紧接着还会来一条
+         * STOP SCHEDULED，而停没停成仍然只看 IDLE CONFIRMED——
+         * 所以这里措辞上不能写成"已停止"。
+         */
+        case MOTOR_MGR_EVENT_SPEED_LIMIT_TRIPPED:
+        {
+            char angle[24];
+            char text[128];
+
+            AngleText(info->angle_deg, angle, sizeof(angle));
+            snprintf(text, sizeof(text),
+                     "SPEED LIMIT: ANGLE %s; AUTO STOP SCHEDULED\r\n", angle);
+            Motor_Print(id, text);
+            break;
+        }
+
+        case MOTOR_MGR_EVENT_HOST_LOST:
+        {
+            char angle[24];
+            char text[128];
+
+            AngleText(info->angle_deg, angle, sizeof(angle));
+            snprintf(text, sizeof(text),
+                     "HOST LINK LOST: AUTO STOP SCHEDULED; ANGLE %s\r\n", angle);
+            Motor_Print(id, text);
+            break;
+        }
+
+        /* 到位跟踪。三条都只描述事实，措辞上都不写"已停机"——
+         * 这三个事件不改变任何控制状态，电机该在哪儿还在哪儿。
+         * 偏了多少也一并打出来：只报"没到位"，操作者还得再敲一次STATUS
+         * 才知道是差一点点还是根本没动。
+         */
+        case MOTOR_MGR_EVENT_POSITION_REACHED:
+        {
+            char angle[24];
+            char text[112];
+
+            AngleText(info->angle_deg, angle, sizeof(angle));
+            snprintf(text, sizeof(text),
+                     "POSITION REACHED: %s DEG\r\n", angle);
+            Motor_Print(id, text);
+            break;
+        }
+
+        case MOTOR_MGR_EVENT_POSITION_NOT_REACHED:
+        {
+            char angle[24];
+            char target[24];
+            char text[144];
+
+            AngleText(info->angle_deg, angle, sizeof(angle));
+            AngleText(info->target_angle_deg, target, sizeof(target));
+            snprintf(text, sizeof(text),
+                     "NOT REACHED: %s DEG, TARGET %s; DRIVER STILL TRYING\r\n",
+                     angle, target);
+            Motor_Print(id, text);
+            break;
+        }
+
+        case MOTOR_MGR_EVENT_POSITION_DEPARTED:
+        {
+            char angle[24];
+            char target[24];
+            char text[144];
+
+            AngleText(info->angle_deg, angle, sizeof(angle));
+            AngleText(info->target_angle_deg, target, sizeof(target));
+            snprintf(text, sizeof(text),
+                     "LEFT TARGET: %s DEG, TARGET %s; HOLDING\r\n",
+                     angle, target);
+            Motor_Print(id, text);
+            break;
+        }
+
+        /* 节点健康。这一组和运行状态无关：空闲的电机掉线也照样报。
+         * 措辞上把"接下来该做什么"直接写出来——这两个事件是操作者
+         * 唯一会看到的提示，掉线之后不去看STATUS的话，
+         * 零点已经作废这件事在别处没有任何提示。
+         */
+        case MOTOR_MGR_EVENT_NODE_OFFLINE:
+        {
+            /* 掉线必然作废零点，所以这句不用看info->zero_valid——
+             * 它在这个事件里恒为0（含义是"事件之后还作不作数"）。
+             */
+            Motor_Print(id, "NODE OFFLINE: ZERO INVALIDATED; "
+                            "PRESS Z AFTER RECOVERY\r\n");
+            break;
+        }
+
+        case MOTOR_MGR_EVENT_NODE_ONLINE:
+        {
+            /* 这里才要看：首次上线时本来就没有零点（没什么可作废的），
+             * 掉线后回来才是"零点刚被清掉、动之前必须先按Z"。
+             */
+            Motor_Print(id, (info->zero_valid != 0U)
+                                ? "NODE ONLINE\r\n"
+                                : "NODE ONLINE: NO ZERO; "
+                                  "PRESS Z BEFORE MOVING\r\n");
+            break;
+        }
+
+        case MOTOR_MGR_EVENT_AXIS_ERROR:
+        {
+            /* 只报码，不提示怎么清。清驱动器锁存错误目前只有
+             * BURST <ID> <COUNT> 这一条路（它是发送队列诊断，
+             * 顺带逐帧发CLEAR_ERRORS），提示一个日常命令会把
+             * 一条诊断路径说成常规操作。码本身在STATUS里也有。
+             */
+            char text[128];
+            snprintf(text, sizeof(text),
+                     "AXIS ERROR: CODE %lu (0x%08lX)\r\n",
+                     (unsigned long)info->axis_error,
+                     (unsigned long)info->axis_error);
+            Motor_Print(id, text);
+            break;
+        }
+
+        /* 反馈丢失。速度模式下紧接着会再来一条 STOP SCHEDULED
+         * （这条事件自己不带"已停机"，因为位置模式下它不停机），
+         * 所以这里只描述事实，停没停看下一行。
+         */
+        case MOTOR_MGR_EVENT_FEEDBACK_LOST:
+        {
+            char angle[24];
+            char text[128];
+
+            AngleText(info->angle_deg, angle, sizeof(angle));
+            snprintf(text, sizeof(text),
+                     "FEEDBACK LOST: NO POSITION FRAMES; ANGLE %s\r\n", angle);
+            Motor_Print(id, text);
+            break;
+        }
+
+        case MOTOR_MGR_EVENT_GROUP_SENT:
+        {
+            char text[80];
+            snprintf(text, sizeof(text), "GROUP SENT %u/%u\r\n",
+                     (unsigned int)info->group_sent,
+                     (unsigned int)info->group_total);
+            UART_Print(text);
+            break;
+        }
+
+        case MOTOR_MGR_EVENT_GROUP_INCOMPLETE:
+        {
+            char text[128];
+            char reason[48];
+
+            /* 复用单台目标的拒绝文案：卡住的原因就是同一套返回码，
+             * 换一份说法只会让两边慢慢对不上。文案自带\r\n，
+             * 这里先把它掐掉好塞进一整行里。
+             */
+            snprintf(reason, sizeof(reason), "%s",
+                     TargetRejectText((MotorManager_Result)info->reject_reason));
+            size_t n = strlen(reason);
+            while (n > 0U && (reason[n - 1U] == '\r' || reason[n - 1U] == '\n'))
+                reason[--n] = '\0';
+
+            snprintf(text, sizeof(text),
+                     "GROUP INCOMPLETE: %u/%u SENT; STUCK AT NODE %u: %s\r\n",
+                     (unsigned int)info->group_sent,
+                     (unsigned int)info->group_total,
+                     (unsigned int)id, reason);
+            UART_Print(text);
+            /* 已经发出去的那几台照常执行自己的目标，不会自己停下来。
+             * 软件不替操作者决定整组要不要收场，但必须把这件事说明白——
+             * 不说的话，一条"部分下发"在操作者眼里和"整组失败"没区别。
+             */
+            UART_Print("ALREADY SENT MOTORS KEEP MOVING; STOP ALL IF NEEDED\r\n");
+            break;
+        }
+
         default:
             break;
     }
@@ -463,6 +662,24 @@ static void HandleCommand(uint8_t node_id, uint8_t command)
     }
 }
 
+/* 到位跟踪的补充行。没有目标时一个字都不打——"曾经到过位"不是当前状态，
+ * 每次STATUS都带出来只会让人以为现在还在位。
+ */
+static void PrintArrivalStatus(uint8_t node_id,
+                               const MotorManager_Status *status)
+{
+    if (status->position_commanded == 0U) return;
+
+    char text[120];
+
+    snprintf(text, sizeof(text),
+             "TARGET=%.2f err=%+.2f deg %s\r\n",
+             (double)status->position_target_deg,
+             (double)status->position_error_deg,
+             status->position_arrived != 0U ? "AT TARGET" : "MOVING");
+    Motor_Print(node_id, text);
+}
+
 /* 输出状态时同时报告心跳在线和位置新鲜度。
  * OFFLINE时的state/error只是上次缓存，不能当作当前状态。
  */
@@ -497,6 +714,11 @@ static void PrintStatus(uint8_t node_id)
                  (unsigned long)status.axis_error);
     }
     Motor_Print(node_id, text);
+
+    /* 跟在这一行后面，手动STATUS和每秒那条轮询输出都自动带上。
+     * 挂在这里而不是挂到各个调用点：三个调用点各挂一次迟早会漏。
+     */
+    PrintArrivalStatus(node_id, &status);
 }
 
 /* 只读总线诊断：报告每条总线的收帧情况和FDCAN协议状态。
@@ -667,10 +889,13 @@ static void HandleGroup(char *args)
         return;
     }
 
-    /* 第二部分：整组检查通过后才依次发送。
+    /* 第二部分：整组检查通过后受理。
      * 目标可能分布在不同总线上，管理模块按各电机自己的句柄发送。
-     * CAN发送不是原子操作：中途失败时，之前的帧无法撤回。
-     * 发送过程中不打印成功信息，减少两帧之间的串口延时。
+     *
+     * 受理不等于发完：帧是分批发的，管理模块按2毫秒的节拍一帧一帧推，
+     * 八台大约十几毫秒发完。这里只报"收到、开始发"，发完或发不出去
+     * 由GROUP_SENT/GROUP_INCOMPLETE事件回报——中途不再输出，
+     * 免得把主循环的节拍拖慢。
      */
     MotorManager_Result fail_reason;
     uint8_t fail_index = 0U;
@@ -688,25 +913,9 @@ static void HandleGroup(char *args)
     }
 
     char text[80];
-
-    if (outcome == MOTOR_MGR_GROUP_PARTIAL)
-    {
-        /* 队列满只是暂时发不出去，和真错误分开报告 */
-        Motor_Print(targets[fail_index].node_id,
-                    fail_reason == MOTOR_MGR_REJECTED_TX_BUSY
-                    ? "GROUP TX QUEUE FULL\r\n"
-                    : "GROUP TARGET TX FAIL\r\n");
-    }
-
-    snprintf(text, sizeof(text),
-             "GROUP ENQUEUED=%u/%u\r\n",
-             (unsigned int)sent, (unsigned int)count);
+    snprintf(text, sizeof(text), "GROUP ACCEPTED %u TARGETS\r\n",
+             (unsigned int)count);
     UART_Print(text);
-
-    if (sent != count)
-    {
-        UART_Print("GROUP INCOMPLETE: CHECK MOTORS; STOP ALL IF NEEDED\r\n");
-    }
 }
 
 /* 发送压力测试：不检查在线、反馈和电机状态，只压CAN发送队列这一层。
@@ -840,6 +1049,65 @@ static void ProcessBurst(void)
     }
 }
 
+/* WD <MS>：设置主机失联超时，0表示关闭；WD不带参数时只查询当前值。
+ *
+ * 默认关闭（见motor_manager.h里这段的说明）：当前的主机就是串口终端本身，
+ * 手动敲一条速度命令之后就不再输入了，默认打开的话每次速度启动都会在
+ * 半秒后被自己停掉，看起来像故障。要验证保护是否真的生效，就显式打开它：
+ *   WD 500  →  S 8 2  →  停手不敲，半秒后应当看到 HOST LINK LOST
+ * 这个操作本身就是接Jetson之前最有价值的一次预演。
+ *
+ * 接Jetson时应当常开，并且把"周期性心跳命令也要喂狗"写进协议：
+ * 只靠"有命令才喂狗"的话，一条长动作命令执行期间主机不说话，
+ * 还是会被判失联。
+ */
+static void HandleWatchdog(char *args)
+{
+    char text[96];
+
+    if (*args == '\0')
+    {
+        uint32_t ms = MotorManager_GetHostTimeout();
+
+        if (ms == 0U)
+            snprintf(text, sizeof(text),
+                     "HOST WATCHDOG: OFF (WD <MS> TO ENABLE)\r\n");
+        else
+            snprintf(text, sizeof(text),
+                     "HOST WATCHDOG: %lu MS\r\n", (unsigned long)ms);
+
+        UART_Print(text);
+        return;
+    }
+
+    char *end;
+    errno = 0;
+    long ms = strtol(args, &end, 10);
+
+    /* 上界只是防手滑：十分钟以上的看门狗等于没有，但要挡住输错的超大值 */
+    if (end == args || errno != 0 || ms < 0L || ms > 600000L)
+    {
+        UART_Print("FORMAT: WD <MS> (0=OFF, JETSON USE 500)\r\n");
+        return;
+    }
+
+    while (isspace((unsigned char)*end)) end++;
+    if (*end != '\0')
+    {
+        UART_Print("FORMAT: WD <MS> (0=OFF, JETSON USE 500)\r\n");
+        return;
+    }
+
+    MotorManager_SetHostTimeout((uint32_t)ms);
+
+    if (ms == 0L)
+        snprintf(text, sizeof(text), "HOST WATCHDOG OFF\r\n");
+    else
+        snprintf(text, sizeof(text), "HOST WATCHDOG ON: %ld MS\r\n", ms);
+
+    UART_Print(text);
+}
+
 /* ------------------------------------------------------------------
  * 整行命令
  * ------------------------------------------------------------------ */
@@ -856,6 +1124,12 @@ static void HandleLine(char *line)
     while (length > 0U && isspace((unsigned char)line[length - 1U]))
         line[--length] = '\0';
     if (length == 0U) return;
+
+    /* 收到一条完整命令就喂一次看门狗，包括下面会被拒绝的非法命令——
+     * 链路是通的这件事比命令本身对不对更重要，一条格式写错的命令
+     * 恰恰说明主机还在、只是我们没看懂。
+     */
+    MotorManager_NotifyHostAlive();
 
     char *args = line;
     while (*args != '\0' && !isspace((unsigned char)*args)) args++;
@@ -892,6 +1166,12 @@ static void HandleLine(char *line)
     if (strcmp(line, "CAN") == 0 && *args == '\0')
     {
         PrintCanDiag();
+        return;
+    }
+    /* 主机失联看门狗：只改软件超时，不碰电机状态 */
+    if (strcmp(line, "WD") == 0)
+    {
+        HandleWatchdog(args);
         return;
     }
     /* 发送队列诊断：会往总线发帧，但只是清错误帧，不改变电机状态 */
@@ -1099,11 +1379,17 @@ HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can1,
     UART_Print(
     "COMMANDS: S=FORWARD R=REVERSE X=IDLE Z=ZERO P=HOLD "
     "+=10deg -=-10deg 0=ZERO TARGET (DEFAULT ID=8)\r\n");
-    UART_Print("NODES: 8=FDCAN1 1=FDCAN2; P/Z/X/S/R <ID>; POS <ID> <DEG>; STATUS <ID>/ALL\r\n");
+    UART_Print("NODES: 1-4=FDCAN1 5-8=FDCAN2; P/Z/X/S/R <ID>; POS <ID> <DEG>; STATUS <ID>/ALL\r\n");
     UART_Print("STOP ALL = REQUEST IDLE FOR ALL CONFIGURED MOTORS\r\n");
     UART_Print("GROUP EXAMPLE: GROUP 8:5 1:-5\r\n");
     UART_Print("CAN = BUS DIAGNOSTICS (READ ONLY)\r\n");
     UART_Print("BURST <ID> <COUNT> = TX QUEUE TEST (1..64, NO STATE CHECKS)\r\n");
+    UART_Print("WD <MS> = HOST LINK WATCHDOG (0=OFF, JETSON USE 500)\r\n");
+    UART_Print("SPEED MODE NEEDS A ZERO FIRST: Z <ID>, THEN S/R <ID>\r\n");
+    UART_Print("POS REPORTS REACHED / NOT REACHED / LEFT TARGET; "
+               "SEE STATUS <ID>\r\n");
+    UART_Print("NODE OFFLINE/ONLINE+AXIS ERROR REPORTED EVEN WHEN IDLE; "
+               "OFFLINE DROPS THE ZERO\r\n");
     return HAL_OK;
 }
 

@@ -144,15 +144,27 @@ static void RunConfigValidationTests(void)
 
     TestPrint("\r\n== PHASE 1: CONFIG VALIDATION (pure, no CAN) ==\r\n");
 
-    /* 合法：默认两节点表必须原样通过 */
+    /* 合法：默认八节点表必须原样通过 */
     got = MotorConfig_Validate(g_motor_config,
                                MOTOR_CONFIG_DEFAULT_COUNT, &index);
     Report("1   default table valid", got, MOTOR_CONFIG_OK);
-    Report("1   default count is 2", MOTOR_CONFIG_DEFAULT_COUNT, 2);
-    Report("1   default node(0)", g_motor_config[0].node_id, 8);
-    Report("1   default node(1)", g_motor_config[1].node_id, 1);
-    Report("1   default bus(0)", g_motor_config[0].bus_index, 0);
-    Report("1   default bus(1)", g_motor_config[1].bus_index, 1);
+    Report("1   default count is 8", MOTOR_CONFIG_DEFAULT_COUNT, 8);
+
+    /* 整张表的映射逐条比对：下标i的节点ID必须是i+1，
+     * 总线必须是前四条0（FDCAN1）、后四条1（FDCAN2）。
+     * 只比条数会漏掉"节点写对了、总线挂错了"——
+     * 那正是这次改动里最容易出错的地方（现场已有的两台总线都换了）。
+     */
+    for (uint8_t i = 0U; i < MOTOR_CONFIG_DEFAULT_COUNT; i++)
+    {
+        char label[40];
+
+        snprintf(label, sizeof(label), "1   idx%u node id", (unsigned int)i);
+        Report(label, g_motor_config[i].node_id, (long)(i + 1U));
+
+        snprintf(label, sizeof(label), "1   node%u bus", (unsigned int)(i + 1U));
+        Report(label, g_motor_config[i].bus_index, (i < 4U) ? 0L : 1L);
+    }
 
     /* 合法：八节点表 */
     got = MotorConfig_Validate(kEightNodes, 8U, &index);
@@ -345,16 +357,23 @@ static void RunReadyTests(void)
     TestPrint("\r\n== PHASE B: AFTER Init, NO FEEDBACK (nodes offline) ==\r\n");
 
     Report("B1  IsReady", MotorManager_IsReady(), 1);
-    Report("B2  GetNodeCount", MotorManager_GetNodeCount(), 2);
-    Report("B3  GetNodeId(0)", MotorManager_GetNodeId(0U), 8);
-    Report("B4  GetNodeId(1)", MotorManager_GetNodeId(1U), 1);
-    Report("B5  GetNodeId(2)",
-           MotorManager_GetNodeId(2U), MOTOR_MANAGER_INVALID_NODE);
+    Report("B2  GetNodeCount", MotorManager_GetNodeCount(), 8);
+    Report("B3  GetNodeId(0)", MotorManager_GetNodeId(0U), 1);
+    Report("B4  GetNodeId(7)", MotorManager_GetNodeId(7U), 8);
+    /* 越界下标改成8。原来写的是2——表只有2条时它确实是第一个越界下标，
+     * 表扩到8条之后下标2变成合法的（节点3），那条断言会一直通过，
+     * 却再也测不到"越界要拒绝"。
+     */
+    Report("B5  GetNodeId(8)",
+           MotorManager_GetNodeId(8U), MOTOR_MANAGER_INVALID_NODE);
 
     Report("B6  IsNodeConfigured(8)", MotorManager_IsNodeConfigured(8U), 1);
     Report("B7  IsNodeConfigured(1)", MotorManager_IsNodeConfigured(1U), 1);
     Report("B8  IsNodeConfigured(0)", MotorManager_IsNodeConfigured(0U), 0);
-    Report("B9  IsNodeConfigured(5)", MotorManager_IsNodeConfigured(5U), 0);
+    /* 未配置的节点改成9。原来用的是5，现在节点5是配置表里的预留条目，
+     * 查出来是1，那条断言会失败——但它本来要验的是"表外的节点查不到"。
+     */
+    Report("B9  IsNodeConfigured(9)", MotorManager_IsNodeConfigured(9U), 0);
 
     Report("B10 GetStatus(0)",
            MotorManager_GetStatus(0U, &status), MOTOR_MGR_REJECTED_NODE);
@@ -411,10 +430,20 @@ static void RunReadyTests(void)
            MOTOR_MGR_GROUP_REJECTED);
     ReportReason("B20 GROUP count=0 reason", reason, MOTOR_MGR_REJECTED_ARG);
 
+    /* 既然默认表已经是8条，要撞到"数量超过节点数"这道检查，
+     * count就得是9，数组也必须真的开够9个。原来传的是3配一个2元素数组——
+     * 表只有2条时3确实超了、检查在循环之前就返回；表扩到8条之后
+     * 3不再是超限值，那条断言会一路走到循环里读ok[2]，越界。
+     */
+    MotorManager_GroupTarget over[9] = {
+        {1U, 10.0f}, {2U, 10.0f}, {3U, 10.0f}, {4U, 10.0f}, {5U, 10.0f},
+        {6U, 10.0f}, {7U, 10.0f}, {8U, 10.0f}, {9U, 10.0f}
+    };
+
     reason = MOTOR_MGR_ACCEPTED;
     sent = 9U;
-    Report("B21 GROUP count>nodes",
-           MotorManager_SetGroupPositions(ok, 3U, &reason, &index, &sent),
+    Report("B21 GROUP count 9>nodes",
+           MotorManager_SetGroupPositions(over, 9U, &reason, &index, &sent),
            MOTOR_MGR_GROUP_REJECTED);
     ReportReason("B21 GROUP count>nodes reason", reason,
                  MOTOR_MGR_REJECTED_ARG);
@@ -448,8 +477,11 @@ static void RunReadyTests(void)
     Report("B31 StartVelocity stop-pending",
            MotorManager_StartVelocity(8U, 1.0f), MOTOR_MGR_REJECTED_STOP_PENDING);
     Report("B32 AnyStopPending", MotorManager_AnyStopPending(), 1);
-    Report("B33 RequestStopAll schedules 1",
-           MotorManager_RequestStopAll(), 1);
+    /* 8条配置里节点8已经登记过了，剩下的1–7各登记一次，所以是7。
+     * 注意这里只数"新登记"的：已经处于停止中的返回ACCEPTED_ALREADY，不计入。
+     */
+    Report("B33 RequestStopAll schedules 7",
+           MotorManager_RequestStopAll(), 7);
 }
 
 /* ------------------------------------------------------------------
@@ -569,9 +601,9 @@ static void RestoreDefaultConfig(FDCAN_HandleTypeDef *can1,
     Report("E1  Init default",
            MotorManager_Init(can1, can2), HAL_OK);
     Report("E2  IsReady", MotorManager_IsReady(), 1);
-    Report("E3  GetNodeCount", MotorManager_GetNodeCount(), 2);
-    Report("E4  node at idx0", MotorManager_GetNodeId(0U), 8);
-    Report("E5  node at idx1", MotorManager_GetNodeId(1U), 1);
+    Report("E3  GetNodeCount", MotorManager_GetNodeCount(), 8);
+    Report("E4  node at idx0", MotorManager_GetNodeId(0U), 1);
+    Report("E5  node at idx7", MotorManager_GetNodeId(7U), 8);
     Report("E6  node 8 configured", MotorManager_IsNodeConfigured(8U), 1);
     Report("E7  node 1 configured", MotorManager_IsNodeConfigured(1U), 1);
 }
