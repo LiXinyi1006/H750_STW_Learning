@@ -14,8 +14,12 @@
  */
 
 /* 一次"发送意图"的记录。cmd是CAN ID低5位的命令字，
- * value是SET_VELOCITY/SET_POSITION这类带float负载的命令的负载值，
- * 其余命令记0。
+ * value/value2是带负载的命令的payload，其余命令记0。
+ *
+ * 每条命令逐字节的对应关系由模拟层按协议解出来，用例只比对数值。
+ * 两个字段都留着的理由：0x0C是"位置+力矩前馈"，0x0F是"速度上限+电流上限"，
+ * 都是两个载荷同处一帧。只记第一个的话，"位置目标发对了"和
+ * "前馈跟着一起发对了"就分不出来——而这两件事恰恰会各自错一次。
  */
 typedef struct
 {
@@ -23,6 +27,7 @@ typedef struct
     uint8_t node_id;
     uint8_t bus_index;
     float   value;
+    float   value2;
 } SimCan_TxRecord;
 
 /* 记录容量。超出的记录被丢弃并计入SimCan_Overflow。 */
@@ -81,6 +86,25 @@ uint32_t SimCan_LogOverflow(void);
 /* 是否有一条指定命令字、指定负载的帧成功发出去过（浮点按容差比较） */
 uint8_t SimCan_SentCommand(uint8_t cmd);
 uint8_t SimCan_SentValue(uint8_t cmd, uint8_t node_id, float value);
+
+/* 同一个语义，比的是payload的第二个字段（见SimCan_TxRecord）。
+ * 0x0C用来看力矩前馈，0x0F用来看电流上限。
+ */
+uint8_t SimCan_SentValue2(uint8_t cmd, uint8_t node_id, float value2);
+
+/* 0x0C那一帧上**同时**满足"位置是position_rev、前馈是torque_nm"。
+ * 拆成两次SimCan_SentValue/SentValue2会匹配到两条不同的帧上：
+ * "位置目标发对了"和"前馈也跟着对了"是各自会单独出错的两件事，
+ * 必须落在同一帧上才算数。
+ */
+uint8_t SimCan_SentPositionWithTorqueFF(uint8_t node_id, float position_rev,
+                                        float torque_nm);
+
+/* 走完整条发送记录的最后一个匹配值；没有匹配时把out留成NAN并返回0。
+ * 用来验证"最后一帧前馈是0"这类**顺序**相关的结论——
+ * 前面发过什么值不重要，撤下那一刻发的是多少才重要。
+ */
+uint8_t SimCan_LastValue(uint8_t cmd, uint8_t node_id, float *out);
 
 /* 是否成功发过一条把指定节点切到axis_state的SET_AXIS_STATE帧。
  * 驱动启动流程时用它判断"闭环请求已经发出去了"，从而把模拟心跳

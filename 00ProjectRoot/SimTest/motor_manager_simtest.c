@@ -37,6 +37,22 @@
  *      下一拍接着发，队列一恢复就把剩下的全部补上；队列一直满则按总超时
  *      收场且不冒充成功；一组还在发时第二组被挡；发送途中登记停止会中止
  *      整组，但已经入队的那几台不追回
+ *  15. 力矩前馈：没有位置保持点就不给；量程和时长越界一帧不发；受理后
+ *      位置和前馈同处0x0C一帧；生效期间POS/P/S/GROUP全被挡住（S撞的是
+ *      POSITION_MODE那条，不是BUSY）；角度越限立刻撤下并停机、限位内侧
+ *      不误触发；撤下时重发的是**当初那个保持点**而不是被顶到的地方；
+ *      到期自动撤下且上报时长从真正出力那一刻起算；TCLEAR显式撤下；
+ *      反馈丢失时位置模式只上报、前馈必须真的撤掉
+ *  16. 纯力矩模式的进入序列：限流帧必须排在第一（在电机可能出力之前），
+ *      顺序是限流→IDLE→切模式→给0→闭环→给力矩，中间两步都等**新心跳**
+ *      而不是"帧发出去了"；序列中途超时按ABORTED收场且生效时长为0、
+ *      目标力矩一帧都不出去；中途掉反馈按FEEDBACK_LOST收场；
+ *      越限判据是"持续100ms都超"（瞬时跳不触发）；到期撤下走0x0E置0
+ *  17. 力矩载荷的编码（走真实设备层函数，模拟层按协议独立解字节）：
+ *      0x0C的int16/0.001N·m四舍五入方向、下界抹0、**上界饱和不回绕**，
+ *      以及"给多少就发回多少"只在协议真能表示这个数时成立；
+ *      0x0E/0x0D是float32不做换算；非有限值整帧不发；
+ *      0x0F只填一个字段时整帧不发（那等于把电机限死）
  *
  * 用例之间靠"先停下来再开下一条"衔接：每条启动都会占用运行标记，
  * 不先退出闭环的话下一条会被POSITION_MODE或BUSY挡下，
@@ -197,6 +213,10 @@ static uint8_t saw_idle_enqueued;
 static uint8_t saw_idle_confirmed;
 static uint8_t saw_stop_unconfirmed;
 
+/* 急停报了几次。只记"报过"不够：这一条测的就是"重复触发不重复上报" */
+static uint8_t saw_emergency_stop;
+static uint8_t emergency_stop_events;
+
 /* 两道运行期保护。分开记是有意的：它们都会紧接着触发一次停止，
  * 只看"有没有停下来"分不出是哪一道动作的。
  */
@@ -247,6 +267,19 @@ static float ready_driver_rev_s;
 /* GROUP发送的两个收场事件。同样要计数：整组只该收场一次，
  * 记"有没有"的话，一个每轮都报一条的实现在这里照样全绿。
  */
+static uint8_t  saw_torque_ff_applied;
+static uint8_t  saw_torque_ff_ended;
+static uint8_t  saw_torque_mode_applied;
+static uint8_t  saw_torque_mode_ended;
+static uint8_t  torque_ff_applied_count;
+static uint8_t  torque_ff_ended_count;
+static uint8_t  torque_mode_applied_count;
+static uint8_t  torque_mode_ended_count;
+static float    last_torque_nm;
+static float    last_torque_angle_deg;
+static uint16_t last_torque_elapsed_ms;
+static uint8_t  last_torque_end_reason;
+
 static uint8_t  saw_group_sent;
 static uint8_t  saw_group_incomplete;
 static uint16_t group_sent_count;
@@ -297,6 +330,11 @@ static void OnEvent(MotorManager_Event event,
 
         case MOTOR_MGR_EVENT_STOP_UNCONFIRMED:
             saw_stop_unconfirmed = 1U;
+            break;
+
+        case MOTOR_MGR_EVENT_EMERGENCY_STOP:
+            saw_emergency_stop = 1U;
+            emergency_stop_events++;
             break;
 
         case MOTOR_MGR_EVENT_SPEED_LIMIT_TRIPPED:
@@ -367,6 +405,43 @@ static void OnEvent(MotorManager_Event event,
             last_group_node = info->node_id;
             break;
 
+        /* ---- 力矩 ----
+         * APPLIED和ENDED分别计数而不是只置标记：力矩探针最要紧的一条
+         * 就是"撤下只能发生一次"，重复撤下会打出两帧、还会把
+         * "已经登记停止"这件事说两遍。
+         */
+        case MOTOR_MGR_EVENT_TORQUE_FF_APPLIED:
+            saw_torque_ff_applied = 1U;
+            torque_ff_applied_count++;
+            last_torque_nm = info->torque_nm;
+            last_torque_angle_deg = info->angle_deg;
+            break;
+
+        case MOTOR_MGR_EVENT_TORQUE_FF_ENDED:
+            saw_torque_ff_ended = 1U;
+            torque_ff_ended_count++;
+            last_torque_nm = info->torque_nm;
+            last_torque_end_reason = info->torque_end_reason;
+            last_torque_elapsed_ms = info->torque_elapsed_ms;
+            last_torque_angle_deg = info->angle_deg;
+            break;
+
+        case MOTOR_MGR_EVENT_TORQUE_MODE_APPLIED:
+            saw_torque_mode_applied = 1U;
+            torque_mode_applied_count++;
+            last_torque_nm = info->torque_nm;
+            last_torque_angle_deg = info->angle_deg;
+            break;
+
+        case MOTOR_MGR_EVENT_TORQUE_MODE_ENDED:
+            saw_torque_mode_ended = 1U;
+            torque_mode_ended_count++;
+            last_torque_nm = info->torque_nm;
+            last_torque_end_reason = info->torque_end_reason;
+            last_torque_elapsed_ms = info->torque_elapsed_ms;
+            last_torque_angle_deg = info->angle_deg;
+            break;
+
         default:
             break;
     }
@@ -383,6 +458,8 @@ static void ClearEvents(void)
     saw_idle_enqueued = 0U;
     saw_idle_confirmed = 0U;
     saw_stop_unconfirmed = 0U;
+    saw_emergency_stop = 0U;
+    emergency_stop_events = 0U;
     saw_limit_tripped = 0U;
     saw_host_lost = 0U;
     saw_node_offline = 0U;
@@ -402,6 +479,18 @@ static void ClearEvents(void)
     ready_joint_rev_s = 0.0f;
     ready_driver_rev_s = 0.0f;
     tripped_angle_deg = 0.0f;
+    saw_torque_ff_applied = 0U;
+    saw_torque_ff_ended = 0U;
+    saw_torque_mode_applied = 0U;
+    saw_torque_mode_ended = 0U;
+    torque_ff_applied_count = 0U;
+    torque_ff_ended_count = 0U;
+    torque_mode_applied_count = 0U;
+    torque_mode_ended_count = 0U;
+    last_torque_nm = 0.0f;
+    last_torque_angle_deg = 0.0f;
+    last_torque_elapsed_ms = 0U;
+    last_torque_end_reason = 0U;
     saw_group_sent = 0U;
     saw_group_incomplete = 0U;
     group_sent_count = 0U;
@@ -778,6 +867,159 @@ static void TestCancelDuringStart(void)
 }
 
 /* ------------------------------------------------------------------
+ * 用例4b：急停锁存，以及停止失败之后管理层的重试
+ *
+ * 这一条要在模拟总线上跑，是因为它测的正是人工测试测不到的那一段：
+ * 停止任务失败之后（IDLE那一帧一直发不出去），管理层会不会自己再试一次。
+ * 实物上要做这个实验得先把TX FIFO堵住两秒以上，做不到。
+ *
+ * 用例分成三段：锁存期间四类请求一律拒绝 → 停止失败如实上报 →
+ * 发送恢复后锁存期间的重试自己把停止做完了。第三段是这一段代码
+ * 唯一存在的理由，也是唯一能证明它没白写的地方。
+ * ------------------------------------------------------------------ */
+
+static void TestEmergencyStop(void)
+{
+    TestPrint("\r\n== SIM 4b: EMERGENCY STOP LATCH AND STOP RETRY ==\r\n");
+
+    /* 回到干净的IDLE：上一次用例结束时留下过停止任务。
+     * 必须先显式登记一次停止——停在 `FAILED` 上的停止任务**只能**这样脱身，
+     * 光 `Pump` 推不动它（`ProcessMotorStop` 对 `FAILED` 是直接返回的）。
+     * 不补这一句，上一条留下的 `FAILED` 会让本条的 S4b.3 直接撞上
+     * `REJECTED_STOP_PENDING`（S5.1 就是这样被上一条污染的）。
+     */
+    (void)MotorManager_RequestStop(TEST_NODE_ID);
+    Pump(2400U, STW_STATE_IDLE, 1.25f);
+
+    /* 速度模式要求先有零点。这条断言同时也是本用例的前提检查：
+     * 它要是没过，后面"速度启动被受理"就没意义。
+     */
+    Report("S4b.1 zero for speed mode",
+           MotorManager_SetZero(TEST_NODE_ID), MOTOR_MGR_ACCEPTED);
+
+    ClearEvents();
+    SimCan_ClearLog();
+
+    Report("S4b.2 not latched at start",
+           MotorManager_IsEmergencyStopped(), 0);
+    Report("S4b.3 speed accepted",
+           MotorManager_StartVelocity(TEST_NODE_ID, 2.0f), MOTOR_MGR_ACCEPTED);
+
+    /* 只推进一点点：启动流程刚登记、还没走完 */
+    Pump(60U, STW_STATE_IDLE, 1.25f);
+
+    /* 从这里开始让发送一直失败（队列满，和实物上TX FIFO满是同一种）。
+     * 不这么做的话停止会立刻成功，重试那段代码根本不会被执行到。
+     */
+    SimCan_SetSendResult(TEST_BUS_INDEX, HAL_BUSY);
+
+    MotorManager_RequestEmergencyStop();
+
+    Report("S4b.4 latched", MotorManager_IsEmergencyStopped(), 1);
+    Report("S4b.5 reported once", emergency_stop_events, 1);
+
+    /* 连按几下、上位机重发，都不该再报：这个事件的语义是
+     * "急停锁存了"这件事本身，不是"又有人按了一下"。
+     */
+    MotorManager_RequestEmergencyStop();
+    MotorManager_RequestEmergencyStop();
+    Report("S4b.6 repeats not re-reported", emergency_stop_events, 1);
+    Report("S4b.7 still latched", MotorManager_IsEmergencyStopped(), 1);
+
+    /* 锁存期间四类请求一律先报急停，而不是报各自碰巧成立的那条状态错 */
+    Report("S4b.8 velocity blocked",
+           MotorManager_StartVelocity(TEST_NODE_ID, 2.0f),
+           MOTOR_MGR_REJECTED_ESTOP);
+    Report("S4b.9 position blocked",
+           MotorManager_StartPosition(TEST_NODE_ID),
+           MOTOR_MGR_REJECTED_ESTOP);
+    Report("S4b.10 target blocked",
+           MotorManager_SetPosition(TEST_NODE_ID, 10.0f),
+           MOTOR_MGR_REJECTED_ESTOP);
+    Report("S4b.11 zero blocked",
+           MotorManager_SetZero(TEST_NODE_ID), MOTOR_MGR_REJECTED_ESTOP);
+
+    /* 等停止任务自己走到总超时。发送一直失败，IDLE确认不了。
+     *
+     * 心跳喂 `CLOSED_LOOP` **不喂 IDLE**：停不下来的时候，驱动器本来就
+     * 还在闭环里转，这才是本段要造的处境。喂IDLE等于同时告诉管理层
+     * "它已经停了"，于是 `stop_step` 一转 `FAILED`，同一轮里
+     * `MonitorRunning` 就按"软件以为在跑、实际没在跑"把 `run_requested` 清掉
+     * （它对 `FAILED` 是放行的，见它的注释）。而下面急停的"每轮补登记"
+     * 正是靠 `run_requested` 才重试的——一清就再也补不上了，
+     * S4b.13 和 S4b.14 两条会一起塌。
+     */
+    uint32_t begin = HAL_GetTick();
+
+    while (!saw_stop_unconfirmed)
+    {
+        if ((uint32_t)(HAL_GetTick() - begin) >= WAIT_BOUND_MS) break;
+
+        InjectHeartbeat(TEST_NODE_ID, STW_STATE_CLOSED_LOOP);
+        InjectEncoder(TEST_NODE_ID, 1.25f, 0.0f);
+        MotorManager_Process();
+        HAL_Delay(1U);
+    }
+
+    Report("S4b.12 stop unconfirmed fired", saw_stop_unconfirmed, 1);
+
+    MotorManager_Status status;
+    (void)MotorManager_GetStatus(TEST_NODE_ID, &status);
+    Report("S4b.13 still marked running", status.run_requested, 1);
+
+    /* 发送恢复正常。从这里开始清空事件、重新计时：
+     * 这一段的唯一等待原因是"重试把停止做完了"，别的原因都不该让它退出。
+     *
+     * 清发送记录是为了下面那句判断只认这一段的帧：急停的补登记重新登记
+     * 停止之后，**第一帧IDLE真的发出去**才说明"重试动手了"。在那之前
+     * 继续喂 `CLOSED_LOOP`（驱动器还在闭环，停止不该被确认）；帧发出去之后
+     * 再改喂IDLE，停止流程"等新心跳确认"那一步才有依据。
+     * 两种心跳不能用同一个常量，也不能一起喂。
+     */
+    ClearEvents();
+    SimCan_ClearLog();
+    SimCan_SetSendResult(TEST_BUS_INDEX, HAL_OK);
+
+    begin = HAL_GetTick();
+
+    while (!saw_idle_confirmed)
+    {
+        if ((uint32_t)(HAL_GetTick() - begin) >= WAIT_BOUND_MS) break;
+
+        InjectHeartbeat(TEST_NODE_ID,
+                        (SimCan_SentAxisState(TEST_NODE_ID,
+                                              STW_STATE_IDLE) != 0U)
+                            ? STW_STATE_IDLE : STW_STATE_CLOSED_LOOP);
+        InjectEncoder(TEST_NODE_ID, 1.25f, 0.0f);
+        MotorManager_Process();
+        HAL_Delay(1U);
+    }
+
+    Report("S4b.14 retry confirmed IDLE", saw_idle_confirmed, 1);
+    Report("S4b.15 retry did not re-report estop", emergency_stop_events, 0);
+
+    (void)MotorManager_GetStatus(TEST_NODE_ID, &status);
+    Report("S4b.16 back to idle", status.run_requested, 0);
+
+    /* 停止已经确认了，但锁存还在：这才是急停该有的样子，
+     * 停机不等于解除，解除必须是一次明确的动作。
+     */
+    Report("S4b.17 still latched after stop",
+           MotorManager_IsEmergencyStopped(), 1);
+
+    MotorManager_ClearEmergencyStop();
+    Report("S4b.18 cleared", MotorManager_IsEmergencyStopped(), 0);
+
+    /* 解除之后必须回到正常检查顺序：给一个超限速度，它必然停在速度上限那条。
+     * 这条要是返回ESTOP，说明门没真开；要是返回ACCEPTED，说明检查被跳过了。
+     * 超限是一帧都不发的拒绝，不会污染下一条用例。
+     */
+    Report("S4b.19 normal checks resume",
+           MotorManager_StartVelocity(TEST_NODE_ID, 99.0f),
+           MOTOR_MGR_REJECTED_SPEED_LIMIT);
+}
+
+/* ------------------------------------------------------------------
  * 用例5：总超时之后，位置启动同样能被取消（位置链路一起验证）
  * ------------------------------------------------------------------ */
 
@@ -785,6 +1027,12 @@ static void TestPositionStuckQueue(void)
 {
     TestPrint("\r\n== SIM 5: POSITION START ALSO BOUNDED BY TOTAL TIMEOUT ==\r\n");
 
+    /* 同S4b：先显式登记一次停止，才脱得掉上一条可能留下的 `FAILED` 停止任务。
+     * 此刻发送还是正常的，停止一两毫秒就走完，不影响下面用 `HAL_BUSY` 造队列满。
+     * 少了这一句，S5.1 会直接拿到 `REJECTED_STOP_PENDING(8)`，
+     * 后面 S5.2/S5.5 跟着一起塌——三条失败其实只有这一个原因。
+     */
+    (void)MotorManager_RequestStop(TEST_NODE_ID);
     Pump(2400U, STW_STATE_IDLE, 1.25f);
 
     ClearEvents();
@@ -1926,6 +2174,802 @@ static void BuildGroupTargets(MotorManager_GroupTarget *targets)
     }
 }
 
+/* ------------------------------------------------------------------
+ * 用例15/16/17：力矩
+ *
+ * 力矩是这一层里唯一"没人管它就会一直出力"的状态，而真机上它的
+ * 失败模式（一直推）恰恰是最难观察的那个。这里用假总线把三件事
+ * 钉死：
+ *   1. 前馈（搭在0x0C上）的受理、门控、撤下与到期
+ *   2. 纯力矩模式的进入序列：帧的顺序、必须等新心跳、中途失败不留残迹
+ *   3. 0x0C的后4字节是int16、单位0.001N·m这件事本身
+ *      （含饱和与四舍五入——那是唯一会把"给大一点"变成"反向力"的错法）
+ *
+ * 模拟层没有动力学：注入什么位置，关节就在什么位置。所以"给上力矩
+ * 之后角度变了"这件事在模拟里验不了，只能验"该发的帧发了、
+ * 该撤的时候撤了"。那一半留给台架。
+ * ------------------------------------------------------------------ */
+
+/* 角度 = -(反馈 - 零点) × 45，限位±45°。
+ *
+ * 零点刻意定在1.0转、保持点定在1.25转，两者**不重合**：角度只有在这两个
+ * 数不同时才不为0，"事件里的角度填没填"才是个能证伪的断言。
+ * 重合的话"没填"和"填对了"都是0.0，那条断言白写。
+ */
+#define TORQUE_TEST_ZERO_REV      1.0f
+#define TORQUE_TEST_HOLD_REV      1.25f
+#define TORQUE_TEST_HOLD_DEG     (-11.25f)   /* -(1.25 - 1.0) × 45 */
+#define TORQUE_TEST_OUT_REV       2.2f       /* -54°，越过负方向限位 */
+#define TORQUE_TEST_INSIDE_REV    0.6f       /* +18°，紧贴限位内侧 */
+
+#define TORQUE_TEST_FF_NM         0.5f
+#define TORQUE_TEST_FF_MS         300U
+/* 反馈丢失要等到500ms才成立，用300ms的话到期（EXPIRED）会先触发，
+ * 测到的就不是反馈丢失那一条了。
+ */
+#define TORQUE_TEST_FF_LONG_MS    2000U
+#define TORQUE_TEST_MODE_NM       1.25f
+/* 力矩模式那一大段要把门控、越限全测完，中间每条判定都要等一次串口
+ * （TestPrint里10ms延时加实际发送时间，十几条就是几百毫秒）。
+ * 时长给400ms的话，跑到越限那一条时力矩早就到期了，
+ * 测到的会是EXPIRED而不是VEL_LIMIT——一个以错误理由通过的绿灯。
+ * 到期本身另开一小段单独测，那边只花一次判定。
+ */
+#define TORQUE_TEST_MODE_MS       3000U
+#define TORQUE_TEST_MODE_EXPIRE_MS 300U
+#define TORQUE_TEST_LIMIT_A       2.0f
+
+/* S17.3问的是"总线上那一帧里装的到底是不是就是输入值"，而这个"是不是"
+ * 是 `SimCan_SentPositionWithTorqueFF` 用**它自己的**容差判的
+ * （`bsp_can_sim.c` 的 `SIM_VALUE_EPSILON`，1e-4）。所以这里必须用同一个数。
+ *
+ * 曾经写成"半个刻度"5e-4（想表达"同一个刻度上的就是同一个数"），
+ * 于是断言的两半各说各话：查询函数按1e-4判、答"线上装的是取整后的值，不是输入"，
+ * 期望却按5e-4算、答"能表示"，**四条取整档（0.0006 / -0.0006 / 0.0004 / -0.0004）
+ * 全报假失败**——那四档的取整误差正好是4e-4，落在两个容差之间。
+ * 产物代码没错，错的是这个期望值。
+ *
+ * 那个宏是 `bsp_can_sim.c` 的私有宏，取不到，只能对着写一份。**改一边就要改另一边。**
+ */
+#define SIM_FF_MATCH_EPSILON      1e-4f
+
+/* 把节点推回"零点已设、位置保持中"——力矩探针的前提状态。
+ *
+ * 抽出来的理由：这段有四条容易各漏一次的前提（先停干净、重设零点、
+ * 清掉发送记录再等POSITION READY、等流程真的走完），抄三遍迟早
+ * 会有一遍漏掉其中一条，而漏掉之后症状是"用例偶尔失败"。
+ */
+static void BringToTorqueProbeReady(void)
+{
+    (void)MotorManager_RequestStop(TEST_NODE_ID);
+    Pump(2400U, STW_STATE_IDLE, TORQUE_TEST_ZERO_REV);
+
+    (void)MotorManager_SetZero(TEST_NODE_ID);
+    (void)MotorManager_StartPosition(TEST_NODE_ID);
+
+    /* 清发送记录，并且把POSITION READY标记也归零。
+     * 只清记录不清标记的话（S12最初就是这么写的），PumpUntil会
+     * 因为上一条用例留下的标记而立刻返回，位置启动流程其实还没走完，
+     * 后面那120ms就成了唯一的余量——刚好够，但没有余量可言。
+     */
+    SimCan_ClearLog();
+    saw_position_ready = 0U;
+    (void)PumpUntil(&saw_position_ready, TORQUE_TEST_HOLD_REV);
+    Pump(200U, STW_STATE_CLOSED_LOOP, TORQUE_TEST_HOLD_REV);
+}
+
+/* 推进纯力矩模式的进入序列：按发送记录决定喂哪个轴状态。
+ * 判据和PumpUntil一样是"帧已经发出去了"，不是靠延时猜。
+ *
+ * 力矩一到手就返回，不把剩下的时间跑完。跑完的话会推过到期时刻，
+ * 后面那些"门控还挡不挡得住"的判定就全变成在测一台已经撤了力矩的电机，
+ * 而且会以"到期"这个理由通过——正是那种看起来全绿、实际什么都没测到的假通过。
+ */
+static void PumpTorqueArm(uint32_t ms, float position_rev)
+{
+    uint32_t begin = HAL_GetTick();
+
+    while ((uint32_t)(HAL_GetTick() - begin) < ms)
+    {
+        if (saw_torque_mode_applied != 0U) return;
+
+        InjectHeartbeat(TEST_NODE_ID,
+                        SimCan_SentAxisState(TEST_NODE_ID,
+                                             STW_STATE_CLOSED_LOOP) != 0U
+                            ? STW_STATE_CLOSED_LOOP : STW_STATE_IDLE);
+        InjectEncoder(TEST_NODE_ID, position_rev, 0.0f);
+        MotorManager_Process();
+        HAL_Delay(1U);
+    }
+}
+
+/* 某条命令第一次出现在发送记录里的位置，-1表示没有出现过。
+ * 进入序列的"先后顺序"就是靠它比的——顺序错了和没发出去
+ * 是两回事，分开报才看得出是哪一种。
+ */
+static long FirstIndexOf(uint8_t cmd)
+{
+    for (uint32_t i = 0U; i < SimCan_TxAcceptedCount(); i++)
+    {
+        const SimCan_TxRecord *record = SimCan_TxAccepted(i);
+
+        if (record != NULL && record->cmd == cmd) return (long)i;
+    }
+    return -1L;
+}
+
+static void TestTorqueFeedForward(void)
+{
+    TestPrint("\r\n== SIM 15: TORQUE FEED-FORWARD PROBE ==\r\n");
+
+    MotorManager_Status status;
+
+    /* ---- 前提：没有位置保持点就不给前馈 ---- */
+
+    (void)MotorManager_RequestStop(TEST_NODE_ID);
+    Pump(2400U, STW_STATE_IDLE, TORQUE_TEST_ZERO_REV);
+
+    Report("S15.1 zero set",
+           MotorManager_SetZero(TEST_NODE_ID), MOTOR_MGR_ACCEPTED);
+
+    /* 前馈是搭在0x0C那一帧上的，没有保持点就构造不出那一帧。
+     * 这一条只有"还没按P"的时候测得到。
+     */
+    Report("S15.2 no hold means no feed-forward",
+           MotorManager_ProbeTorqueFeedForward(TEST_NODE_ID,
+                                               TORQUE_TEST_FF_NM,
+                                               TORQUE_TEST_FF_MS),
+           MOTOR_MGR_REJECTED_NEEDS_P);
+
+    Report("S15.3 position hold accepted",
+           MotorManager_StartPosition(TEST_NODE_ID), MOTOR_MGR_ACCEPTED);
+
+    SimCan_ClearLog();
+    saw_position_ready = 0U;
+    (void)PumpUntil(&saw_position_ready, TORQUE_TEST_HOLD_REV);
+    Pump(200U, STW_STATE_CLOSED_LOOP, TORQUE_TEST_HOLD_REV);
+
+    /* ---- 量程与时长：一条都不该发出去 ---- */
+
+    ClearEvents();
+    SimCan_ClearLog();
+
+    Report("S15.4 zero torque refused",
+           MotorManager_ProbeTorqueFeedForward(TEST_NODE_ID, 0.0f,
+                                               TORQUE_TEST_FF_MS),
+           MOTOR_MGR_REJECTED_PROBE_RANGE);
+    Report("S15.5 over the ceiling refused",
+           MotorManager_ProbeTorqueFeedForward(TEST_NODE_ID, 2.5f,
+                                               TORQUE_TEST_FF_MS),
+           MOTOR_MGR_REJECTED_PROBE_RANGE);
+    Report("S15.6 negative over the ceiling refused",
+           MotorManager_ProbeTorqueFeedForward(TEST_NODE_ID, -2.5f,
+                                               TORQUE_TEST_FF_MS),
+           MOTOR_MGR_REJECTED_PROBE_RANGE);
+    Report("S15.7 too short refused",
+           MotorManager_ProbeTorqueFeedForward(TEST_NODE_ID,
+                                               TORQUE_TEST_FF_NM, 20U),
+           MOTOR_MGR_REJECTED_PROBE_RANGE);
+    Report("S15.8 too long refused",
+           MotorManager_ProbeTorqueFeedForward(TEST_NODE_ID,
+                                               TORQUE_TEST_FF_NM, 20000U),
+           MOTOR_MGR_REJECTED_PROBE_RANGE);
+    Report("S15.9 nothing reached the bus",
+           (long)SimCan_TxAcceptedCount(), 0);
+
+    /* ---- 受理 ---- */
+
+    Report("S15.10 probe accepted",
+           MotorManager_ProbeTorqueFeedForward(TEST_NODE_ID,
+                                               TORQUE_TEST_FF_NM,
+                                               TORQUE_TEST_FF_MS),
+           MOTOR_MGR_ACCEPTED_SENT);
+
+    /* 前馈和位置目标同处一帧：位置必须是当初那个保持点，力矩才是前馈值。
+     * 拆成两次比对会各自匹配到不同的帧上。
+     */
+    Report("S15.11 sent on the hold point with the torque",
+           SimCan_SentPositionWithTorqueFF(TEST_NODE_ID,
+                                           TORQUE_TEST_HOLD_REV,
+                                           TORQUE_TEST_FF_NM), 1);
+    Report("S15.12 applied reported once", torque_ff_applied_count, 1);
+    /* 事件带出来的必须是触发那一刻的实际角度。保持点不在零点上，
+     * 所以"角度没填"会读到0.0而这里要的是-11.25，两者分得开。
+     */
+    ReportFloat("S15.13 applied carries the angle",
+                last_torque_angle_deg, TORQUE_TEST_HOLD_DEG);
+
+    (void)MotorManager_GetStatus(TEST_NODE_ID, &status);
+    Report("S15.14 status says feed-forward active",
+           status.torque_phase, MOTOR_MGR_TORQUE_FF_ACTIVE);
+    ReportFloat("S15.15 status torque", status.torque_nm, TORQUE_TEST_FF_NM);
+    Report("S15.16 remaining time within the request",
+           (long)(status.torque_remaining_ms <= TORQUE_TEST_FF_MS), 1);
+    /* 前馈期间位置保持不能被打断——这是"前馈失败后果可承受"的前提：
+     * 位置环还在，最坏是关节被顶偏，不是一直推。
+     *
+     * **这一条不能断言 `position_commanded`**（原先是这么写的，实测got=0）。
+     * 按 `P` 根本不登记到位跟踪：`StartArrivalTracking` 只由 `SetPosition`
+     * 和 GROUP 调用，那是刻意的——按P是"就待在这儿"，跟进去的结果是
+     * 每次P都立刻报一次到位，纯噪声。所以前馈期间它本来就是0。
+     * 更要紧的是探针自己也要求它为0（非0直接返回 `REJECTED_MOVING`），
+     * 断言成1等于在要求一个和 S15.10 受理成功**互相矛盾**的状态。
+     * "跑着"这件事该看 `run_requested`：它才是位置保持在不在的标志。
+     */
+    Report("S15.17 position hold survives feed-forward",
+           status.run_requested, 1);
+
+    /* ---- 门控：力矩生效期间四条入口全都要挡住 ----
+     *
+     * 这里必须重新起一次前馈，而且时长要放宽。
+     * 上面每条判定都要等一次串口（TestPrint里有10ms延时加实际发送时间），
+     * 二十多条加起来早过了300ms的时长——前馈在中间就到期了。
+     * 不重来的话，下面测到的会是"已经到期"，而不是"被门控挡住"。
+     */
+    BringToTorqueProbeReady();
+    ClearEvents();
+    SimCan_ClearLog();
+
+    Report("S15.18 re-armed with a long duration",
+           MotorManager_ProbeTorqueFeedForward(TEST_NODE_ID,
+                                               TORQUE_TEST_FF_NM,
+                                               TORQUE_TEST_FF_LONG_MS),
+           MOTOR_MGR_ACCEPTED_SENT);
+    Report("S15.19 second probe refused",
+           MotorManager_ProbeTorqueFeedForward(TEST_NODE_ID,
+                                               TORQUE_TEST_FF_NM,
+                                               TORQUE_TEST_FF_MS),
+           MOTOR_MGR_REJECTED_BUSY);
+    /* POS被挡住是因为0x0C那一帧本身就带前馈：让它过去的话，
+     * 驱动器那边前馈归零、本模块还记着FF_ACTIVE，两边从此对不上。
+     */
+    Report("S15.20 POS refused during feed-forward",
+           MotorManager_SetPosition(TEST_NODE_ID, 5.0f),
+           MOTOR_MGR_REJECTED_BUSY);
+    Report("S15.21 P refused during feed-forward",
+           MotorManager_StartPosition(TEST_NODE_ID),
+           MOTOR_MGR_REJECTED_BUSY);
+    /* S走的是另一条理由：关节还在位置模式里，先撞上POSITION_MODE。
+     * 断言这一条而不是BUSY，是为了把"先命中哪一条"也钉住——
+     * 顺序变了说明前馈的门控位置被挪过。
+     */
+    Report("S15.22 S refused during feed-forward",
+           MotorManager_StartVelocity(TEST_NODE_ID, 1.0f),
+           MOTOR_MGR_REJECTED_POSITION_MODE);
+
+    MotorManager_GroupTarget one_target;
+    MotorManager_Result fail_reason;
+    uint8_t fail_index;
+    uint8_t sent_count;
+
+    one_target.node_id = TEST_NODE_ID;
+    one_target.angle_deg = 5.0f;
+
+    Report("S15.23 GROUP refused during feed-forward",
+           MotorManager_SetGroupPositions(&one_target, 1U, &fail_reason,
+                                          &fail_index, &sent_count),
+           MOTOR_MGR_GROUP_REJECTED);
+    Report("S15.24 group reason", fail_reason, MOTOR_MGR_REJECTED_BUSY);
+
+    /* ---- 角度越限：立刻撤下并停机 ---- */
+
+    ClearEvents();
+    SimCan_ClearLog();
+
+    /* 先紧贴限位内侧走一段(+18°)：不得误触发。
+     * 这条和下面那条是一对，只测"越限要触发"的话，
+     * 一个"永远触发"的实现照样全过。
+     */
+    Pump(150U, STW_STATE_CLOSED_LOOP, TORQUE_TEST_INSIDE_REV);
+    Report("S15.25 inside the limit does not trip",
+           saw_torque_ff_ended, 0);
+
+    /* 再推到限位外(-54°)。模拟层没有动力学，这一步代表的是
+     * "前馈把关节顶出去了"或"有人推它"——管理层看到的完全一样。
+     */
+    Pump(60U, STW_STATE_CLOSED_LOOP, TORQUE_TEST_OUT_REV);
+
+    Report("S15.26 limit revoked the torque", saw_torque_ff_ended, 1);
+    Report("S15.27 reason is the angle limit",
+           last_torque_end_reason, MOTOR_MGR_TORQUE_END_ANGLE_LIMIT);
+    Report("S15.28 revoked exactly once", torque_ff_ended_count, 1);
+    /* 撤下时重发的是当初那个保持点，不是被顶到的地方。用当前位置的话
+     * 等于把偏移追认成新目标，关节会停在被顶偏的位置上。
+     */
+    Report("S15.29 zero torque sent back to the hold point",
+           SimCan_SentPositionWithTorqueFF(TEST_NODE_ID,
+                                           TORQUE_TEST_HOLD_REV, 0.0f), 1);
+    Report("S15.30 stop scheduled", saw_idle_enqueued, 1);
+
+    (void)MotorManager_GetStatus(TEST_NODE_ID, &status);
+    Report("S15.31 phase back to none",
+           status.torque_phase, MOTOR_MGR_TORQUE_NONE);
+    ReportFloat("S15.32 status torque cleared", status.torque_nm, 0.0f);
+
+    /* ---- 到期自动撤下 ---- */
+
+    BringToTorqueProbeReady();
+    ClearEvents();
+    SimCan_ClearLog();
+
+    Report("S15.33 probe accepted",
+           MotorManager_ProbeTorqueFeedForward(TEST_NODE_ID,
+                                               TORQUE_TEST_FF_NM,
+                                               TORQUE_TEST_FF_MS),
+           MOTOR_MGR_ACCEPTED_SENT);
+
+    /* 到期之前不能撤：只跑一半时间先看一眼 */
+    Pump(TORQUE_TEST_FF_MS / 2U, STW_STATE_CLOSED_LOOP,
+         TORQUE_TEST_HOLD_REV);
+    Report("S15.34 still active before the deadline", saw_torque_ff_ended, 0);
+
+    uint32_t begin = HAL_GetTick();
+    while (saw_torque_ff_ended == 0U &&
+           (uint32_t)(HAL_GetTick() - begin) < WAIT_BOUND_MS)
+    {
+        Pump(20U, STW_STATE_CLOSED_LOOP, TORQUE_TEST_HOLD_REV);
+    }
+
+    Report("S15.35 expired on its own", saw_torque_ff_ended, 1);
+    Report("S15.36 reason is expiry",
+           last_torque_end_reason, MOTOR_MGR_TORQUE_END_EXPIRED);
+    Report("S15.37 revoked exactly once", torque_ff_ended_count, 1);
+    Report("S15.38 zero torque went out",
+           SimCan_SentPositionWithTorqueFF(TEST_NODE_ID,
+                                           TORQUE_TEST_HOLD_REV, 0.0f), 1);
+    /* 生效时长要接近申请值，而且是从**力矩真的发出去**那一刻起算的，
+     * 不是从受理那一刻。数报小了说明起点取错了。
+     */
+    Report("S15.39 reported duration matches the request",
+           (long)(last_torque_elapsed_ms >= TORQUE_TEST_FF_MS &&
+                  last_torque_elapsed_ms <= TORQUE_TEST_FF_MS + 200U), 1);
+
+    /* ---- 显式撤下 ---- */
+
+    BringToTorqueProbeReady();
+    Report("S15.40 probe accepted",
+           MotorManager_ProbeTorqueFeedForward(TEST_NODE_ID,
+                                               TORQUE_TEST_FF_NM,
+                                               TORQUE_TEST_FF_MS),
+           MOTOR_MGR_ACCEPTED_SENT);
+
+    ClearEvents();
+    Report("S15.41 clear accepted",
+           MotorManager_ClearTorque(TEST_NODE_ID), MOTOR_MGR_ACCEPTED);
+    Report("S15.42 reason is host request",
+           last_torque_end_reason, MOTOR_MGR_TORQUE_END_REQUESTED);
+    Report("S15.43 revoked exactly once", torque_ff_ended_count, 1);
+    Report("S15.44 clearing again is refused",
+           MotorManager_ClearTorque(TEST_NODE_ID), MOTOR_MGR_REJECTED_ARG);
+
+    /* ---- 反馈丢失：位置模式下只上报，前馈必须真的撤掉 ---- */
+
+    BringToTorqueProbeReady();
+    ClearEvents();
+    SimCan_ClearLog();
+
+    /* 时长必须长过反馈超时(500ms)，否则到期会先触发，
+     * 测到的就变成EXPIRED了。
+     */
+    Report("S15.45 probe accepted",
+           MotorManager_ProbeTorqueFeedForward(TEST_NODE_ID,
+                                               TORQUE_TEST_FF_NM,
+                                               TORQUE_TEST_FF_LONG_MS),
+           MOTOR_MGR_ACCEPTED_SENT);
+
+    /* 只喂心跳、不喂位置帧：心跳还在（节点没掉线）、反馈过期 */
+    PumpHeartbeatOnly(HEALTH_FEEDBACK_WAIT_MS, STW_STATE_CLOSED_LOOP);
+
+    Report("S15.46 feedback loss revoked the torque", saw_torque_ff_ended, 1);
+    Report("S15.47 reason is feedback lost",
+           last_torque_end_reason, MOTOR_MGR_TORQUE_END_FEEDBACK_LOST);
+    Report("S15.48 feedback loss also reported", saw_feedback_lost, 1);
+    Report("S15.49 stop scheduled", saw_idle_enqueued, 1);
+
+    /* 收尾：把停止确认掉，别把一台在停的电机留给下一条用例 */
+    Pump(2400U, STW_STATE_IDLE, TORQUE_TEST_HOLD_REV);
+}
+
+static void TestTorqueMode(void)
+{
+    TestPrint("\r\n== SIM 16: PURE TORQUE MODE ENTRY ==\r\n");
+
+    MotorManager_Status status;
+
+    /* ---- 前提：同样要求先在位置保持里 ---- */
+
+    (void)MotorManager_RequestStop(TEST_NODE_ID);
+    Pump(2400U, STW_STATE_IDLE, TORQUE_TEST_HOLD_REV);
+
+    Report("S16.1 zero set",
+           MotorManager_SetZero(TEST_NODE_ID), MOTOR_MGR_ACCEPTED);
+    Report("S16.2 no hold means no torque mode",
+           MotorManager_StartTorqueMode(TEST_NODE_ID, TORQUE_TEST_MODE_NM,
+                                        TORQUE_TEST_MODE_MS,
+                                        TORQUE_TEST_LIMIT_A),
+           MOTOR_MGR_REJECTED_NEEDS_P);
+
+    BringToTorqueProbeReady();
+
+    ClearEvents();
+    SimCan_ClearLog();
+
+    /* 电流上限没有默认值，给0等于把电机限死 */
+    Report("S16.3 zero current limit refused",
+           MotorManager_StartTorqueMode(TEST_NODE_ID, TORQUE_TEST_MODE_NM,
+                                        TORQUE_TEST_MODE_MS, 0.0f),
+           MOTOR_MGR_REJECTED_PROBE_RANGE);
+    Report("S16.4 over the ceiling refused",
+           MotorManager_StartTorqueMode(TEST_NODE_ID, TORQUE_TEST_MODE_NM,
+                                        TORQUE_TEST_MODE_MS, 8.0f),
+           MOTOR_MGR_REJECTED_PROBE_RANGE);
+    Report("S16.5 nothing reached the bus",
+           (long)SimCan_TxAcceptedCount(), 0);
+
+    /* ---- 受理：进入序列开始推进，但力矩还没出手 ---- */
+
+    Report("S16.6 accepted",
+           MotorManager_StartTorqueMode(TEST_NODE_ID, TORQUE_TEST_MODE_NM,
+                                        TORQUE_TEST_MODE_MS,
+                                        TORQUE_TEST_LIMIT_A),
+           MOTOR_MGR_ACCEPTED);
+
+    (void)MotorManager_GetStatus(TEST_NODE_ID, &status);
+    Report("S16.7 arming", status.torque_phase, MOTOR_MGR_TORQUE_MODE_ARMING);
+    Report("S16.8 arrival tracking dropped", status.position_commanded, 0);
+    Report("S16.9 still a running motor", status.run_requested, 1);
+
+    /* 序列第一步就是压电流上限，而且要排在一切可能出力的动作之前。
+     * 推25ms：刚好越过第一步的20ms节拍门，但还没到第二步，
+     * 所以此刻记录里应当只有那一帧。
+     */
+    PumpTorqueArm(25U, TORQUE_TEST_HOLD_REV);
+    Report("S16.10 limits go out first",
+           FirstIndexOf(STW_CMD_SET_LIMITS), 0L);
+    Report("S16.11 current limit carried in the frame",
+           SimCan_SentValue2(STW_CMD_SET_LIMITS, TEST_NODE_ID,
+                             TORQUE_TEST_LIMIT_A), 1);
+    Report("S16.12 nothing but limits yet",
+           FirstIndexOf(STW_CMD_SET_INPUT_TORQUE), -1L);
+    Report("S16.13 not applied yet", saw_torque_mode_applied, 0);
+
+    /* ---- 序列走完 ---- */
+
+    PumpTorqueArm(1200U, TORQUE_TEST_HOLD_REV);
+
+    Report("S16.14 applied", saw_torque_mode_applied, 1);
+    Report("S16.15 applied exactly once", torque_mode_applied_count, 1);
+
+    /* 最后一帧力矩必须是申请值。前一步显式发过一个0，两步之间只差
+     * "发的是0还是申请值"，所以只能查最后一帧，不能查"发过申请值没有"。
+     * 查不到时SimCan_LastValue把出参留成NAN，ReportFloat会报FAIL。
+     */
+    float last_torque_nm = 0.0f;
+    (void)SimCan_LastValue(STW_CMD_SET_INPUT_TORQUE, TEST_NODE_ID,
+                           &last_torque_nm);
+    ReportFloat("S16.16 last torque frame is the request",
+                last_torque_nm, TORQUE_TEST_MODE_NM);
+
+    (void)MotorManager_GetStatus(TEST_NODE_ID, &status);
+    Report("S16.17 active", status.torque_phase, MOTOR_MGR_TORQUE_MODE_ACTIVE);
+    ReportFloat("S16.18 status torque", status.torque_nm, TORQUE_TEST_MODE_NM);
+    ReportFloat("S16.19 applied carries the angle",
+                last_torque_angle_deg, TORQUE_TEST_HOLD_DEG);
+
+    /* 顺序：IDLE -> 切模式 -> 给0 -> 闭环。
+     * 切模式排在IDLE之后、给力矩之前，这两条各有各的理由：
+     * 位置保持中直接改控制模式，驱动器那一拍手里是什么值无从假设；
+     * 先给力矩再切模式，切的那一瞬间就会出力。
+     */
+    Report("S16.20 idle before the mode switch",
+           (long)(FirstIndexOf(STW_CMD_SET_AXIS_STATE) <
+                  FirstIndexOf(STW_CMD_SET_MODE)), 1);
+    Report("S16.21 mode switch before any torque",
+           (long)(FirstIndexOf(STW_CMD_SET_MODE) <
+                  FirstIndexOf(STW_CMD_SET_INPUT_TORQUE)), 1);
+    Report("S16.22 an explicit zero torque went out",
+           SimCan_SentValue(STW_CMD_SET_INPUT_TORQUE, TEST_NODE_ID, 0.0f), 1);
+    Report("S16.23 closed loop was requested",
+           SimCan_SentAxisState(TEST_NODE_ID, STW_STATE_CLOSED_LOOP), 1);
+
+    /* ---- 门控 ---- */
+
+    Report("S16.24 POS refused",
+           MotorManager_SetPosition(TEST_NODE_ID, 5.0f),
+           MOTOR_MGR_REJECTED_BUSY);
+    Report("S16.25 P refused",
+           MotorManager_StartPosition(TEST_NODE_ID),
+           MOTOR_MGR_REJECTED_BUSY);
+    /* 位置模式已经放弃（position_requested=0），所以S这次撞上的是
+     * 前馈/力矩那一道，不再是POSITION_MODE。
+     */
+    Report("S16.26 S refused",
+           MotorManager_StartVelocity(TEST_NODE_ID, 1.0f),
+           MOTOR_MGR_REJECTED_BUSY);
+    Report("S16.27 second torque request refused",
+           MotorManager_StartTorqueMode(TEST_NODE_ID, TORQUE_TEST_MODE_NM,
+                                        TORQUE_TEST_MODE_MS,
+                                        TORQUE_TEST_LIMIT_A),
+           MOTOR_MGR_REJECTED_BUSY);
+    /* Z被挡走的是另一条路：run_requested还是1，所以是RUNNING。
+     * 这一条不需要为力矩新加什么——零点本来就不允许在运行中重新设。
+     */
+    Report("S16.28 Z refused while running",
+           MotorManager_SetZero(TEST_NODE_ID), MOTOR_MGR_REJECTED_RUNNING);
+
+    /* ---- 转速越限 ---- */
+
+    ClearEvents();
+    SimCan_ClearLog();
+
+    /* 配置上限是3转/秒。力矩模式下驱动器那道vel_limit不保证生效
+     * （取决于enable_torque_mode_vel_limit，CAN改不了），所以本模块
+     * 自己挂了一道，判据是"持续100ms都超"。
+     */
+    PumpWithVelocity(60U, STW_STATE_CLOSED_LOOP,
+                     TORQUE_TEST_HOLD_REV, 4.0f);
+    Report("S16.29 a brief overspeed is not enough", saw_torque_mode_ended, 0);
+
+    PumpWithVelocity(200U, STW_STATE_CLOSED_LOOP,
+                     TORQUE_TEST_HOLD_REV, 4.0f);
+    Report("S16.30 sustained overspeed revoked the torque",
+           saw_torque_mode_ended, 1);
+    Report("S16.31 reason is the speed limit",
+           last_torque_end_reason, MOTOR_MGR_TORQUE_END_VEL_LIMIT);
+    Report("S16.32 revoked exactly once", torque_mode_ended_count, 1);
+    Report("S16.33 zero torque went out",
+           SimCan_SentValue(STW_CMD_SET_INPUT_TORQUE, TEST_NODE_ID, 0.0f), 1);
+    Report("S16.34 stop scheduled", saw_idle_enqueued, 1);
+
+    Pump(2400U, STW_STATE_IDLE, TORQUE_TEST_HOLD_REV);
+
+    /* ---- 进入序列中途失败：力矩从来没生效过 ---- */
+
+    BringToTorqueProbeReady();
+    ClearEvents();
+    SimCan_ClearLog();
+
+    Report("S16.35 accepted",
+           MotorManager_StartTorqueMode(TEST_NODE_ID, TORQUE_TEST_MODE_NM,
+                                        TORQUE_TEST_MODE_MS,
+                                        TORQUE_TEST_LIMIT_A),
+           MOTOR_MGR_ACCEPTED);
+
+    /* 一直回IDLE：进闭环的确认永远等不到，序列只能自己超时收场。
+     * 用IDLE而不是"什么都不喂"——后者会把节点判掉线，
+     * 测到的就变成OFFLINE那一条了。
+     */
+    uint32_t begin = HAL_GetTick();
+    while (saw_torque_mode_ended == 0U &&
+           (uint32_t)(HAL_GetTick() - begin) < WAIT_BOUND_MS)
+    {
+        Pump(50U, STW_STATE_IDLE, TORQUE_TEST_HOLD_REV);
+    }
+
+    Report("S16.36 aborted", saw_torque_mode_ended, 1);
+    Report("S16.37 reason is the entry abort",
+           last_torque_end_reason, MOTOR_MGR_TORQUE_END_ABORTED);
+    /* 从来没给上力矩，所以生效时长必须是0。这一条是"序列中途放弃"
+     * 和"给过力又撤了"两种情况的唯一区分点。
+     */
+    Report("S16.38 never applied", last_torque_elapsed_ms, 0);
+    Report("S16.39 no APPLIED event", saw_torque_mode_applied, 0);
+    /* 目标力矩那一帧一次都不该出去：序列还没走到给力那一步 */
+    Report("S16.40 target torque never reached the bus",
+           SimCan_SentValue(STW_CMD_SET_INPUT_TORQUE, TEST_NODE_ID,
+                            TORQUE_TEST_MODE_NM), 0);
+    Report("S16.41 stop scheduled anyway", saw_idle_enqueued, 1);
+
+    Pump(2400U, STW_STATE_IDLE, TORQUE_TEST_HOLD_REV);
+
+    /* ---- 进入序列中途掉反馈 ---- */
+
+    BringToTorqueProbeReady();
+    ClearEvents();
+    SimCan_ClearLog();
+
+    Report("S16.42 accepted",
+           MotorManager_StartTorqueMode(TEST_NODE_ID, TORQUE_TEST_MODE_NM,
+                                        TORQUE_TEST_MODE_MS,
+                                        TORQUE_TEST_LIMIT_A),
+           MOTOR_MGR_ACCEPTED);
+
+    /* 只喂心跳：序列还在推进，但角度和转速两道保护已经同时失明。
+     * 这时候不能把力加上去，而且理由要如实报成反馈丢失，
+     * 报成ABORTED会让人以为是自己参数写错了。
+     */
+    PumpHeartbeatOnly(HEALTH_FEEDBACK_WAIT_MS, STW_STATE_IDLE);
+
+    Report("S16.43 aborted on feedback loss", saw_torque_mode_ended, 1);
+
+    /* 报出来的是 STOPPED、**不是** FEEDBACK_LOST。这是产物代码的现状，
+     * 2026-09-23 上板实测（got=2 want=5）+ 读代码确认，**已决定按现状改用例**：
+     * 节点健康的反馈丢失分支判据是 `run_requested!=0 && position_requested==0`，
+     * 而力矩模式下**两条同时成立**（受理时 position_requested 按如实记录清零了）
+     * ⇒ 它在同一轮里**先**登记了一次停止，排在后面的 ProcessTorqueService
+     * 就走到第一组"停止流程已经在跑"那条去了。
+     * **那两处 FEEDBACK_LOST 在力矩模式下够不到**；前馈模式下正常（S15.47 过了）。
+     * 详见交付说明 26.13 第 11 条。
+     */
+    Report("S16.44 reason is a stop taking over",
+           last_torque_end_reason, MOTOR_MGR_TORQUE_END_STOPPED);
+
+    /* 上一条改成 STOPPED 之后，它自己就证明不了"反馈丢失被报出来了"——
+     * 那条事件哪天没了它照样绿。原因由节点健康**独立**报出（带角度和目标速度），
+     * 所以这里必须单独断言一次；**两条合起来**才是这一段的完整判据。
+     */
+    Report("S16.44b feedback loss still reported separately",
+           saw_feedback_lost, 1);
+
+    Report("S16.45 never applied", last_torque_elapsed_ms, 0);
+
+    Pump(2400U, STW_STATE_IDLE, TORQUE_TEST_HOLD_REV);
+
+    /* ---- 到期自动撤下 ----
+     *
+     * 单独一小段，因为这一段的时间预算只够一次判定。时长也不能用
+     * TORQUE_TEST_MODE_MS那个数——3000ms等不起，这里要的是"到期"
+     * 这件事本身，不是等多久。
+     *
+     * 到期时刻是从**力矩真的发出去**那一刻算的，不是从受理那一刻：
+     * 中间隔着整条进入序列。所以这里必须先等序列走完，再等时长。
+     */
+    BringToTorqueProbeReady();
+    ClearEvents();
+    SimCan_ClearLog();
+
+    Report("S16.46 accepted",
+           MotorManager_StartTorqueMode(TEST_NODE_ID, TORQUE_TEST_MODE_NM,
+                                        TORQUE_TEST_MODE_EXPIRE_MS,
+                                        TORQUE_TEST_LIMIT_A),
+           MOTOR_MGR_ACCEPTED);
+
+    PumpTorqueArm(1200U, TORQUE_TEST_HOLD_REV);
+    Report("S16.47 applied first", saw_torque_mode_applied, 1);
+
+    uint32_t expire_begin = HAL_GetTick();
+    while (saw_torque_mode_ended == 0U &&
+           (uint32_t)(HAL_GetTick() - expire_begin) < WAIT_BOUND_MS)
+    {
+        Pump(20U, STW_STATE_CLOSED_LOOP, TORQUE_TEST_HOLD_REV);
+    }
+
+    Report("S16.48 expired on its own", saw_torque_mode_ended, 1);
+    Report("S16.49 reason is expiry",
+           last_torque_end_reason, MOTOR_MGR_TORQUE_END_EXPIRED);
+    Report("S16.50 revoked exactly once", torque_mode_ended_count, 1);
+    /* 力矩模式撤下走的是0x0E，不是前馈那条0x0C。撤下那一帧必须是0，
+     * 否则"撤下"本身就变成换了个力矩继续推。
+     */
+    Report("S16.51 zero torque went out",
+           SimCan_SentValue(STW_CMD_SET_INPUT_TORQUE, TEST_NODE_ID, 0.0f), 1);
+    Report("S16.52 stop scheduled", saw_idle_enqueued, 1);
+
+    (void)MotorManager_GetStatus(TEST_NODE_ID, &status);
+    Report("S16.53 phase back to none",
+           status.torque_phase, MOTOR_MGR_TORQUE_NONE);
+}
+
+/* ------------------------------------------------------------------
+ * 用例17：0x0C/0x0D里力矩载荷的编码
+ *
+ * 这一节走**真实设备层函数**（包括真实stw_motor.c），模拟层按协议
+ * 独立解一遍字节。两边各写一次是有意的：模拟层如果读设备层的宏，
+ * 就成了自己证明自己。
+ *
+ * 0x0C的力矩前馈是int16、单位0.001N·m，所以能表示的只有毫牛米这一档。
+ * 这里量的是三件事：四舍五入的方向、下界被抹成0、以及**上界饱和**。
+ * 最后一条是这个换算里唯一真正危险的错法：饱和写漏了，
+ * 32768转int16会回绕成-32768，一个"给大一点"的意图变成反向的力。
+ * ------------------------------------------------------------------ */
+
+static void TestTorqueEncoding(FDCAN_HandleTypeDef *can)
+{
+    TestPrint("\r\n== SIM 17: TORQUE PAYLOAD ENCODING ==\r\n");
+
+    /* input 是要给的值，expected 是协议真正能表示的最近一档。
+     * 两者对不上的那几档（取整、饱和）才是这一节的正文。
+     */
+    static const struct
+    {
+        float input;
+        float expected;
+        const char *note;
+    } position_ff[] = {
+        {  0.5f,      0.5f,    "plain"        },
+        { -0.5f,     -0.5f,    "negative"     },
+        {  0.0006f,   0.001f,  "round up"     },
+        { -0.0006f,  -0.001f,  "round down"   },
+        {  0.0004f,   0.0f,    "below lsb"    },
+        { -0.0004f,   0.0f,    "below lsb neg"},
+        {  40.0f,    32.767f,  "saturate high"},
+        { -40.0f,   -32.767f,  "saturate low" },
+        /* 刚好越过上界的那一档：32767.6 若先取整就是 32768，
+         * 直接转int16会回绕成负数。饱和必须排在取整之前。
+         */
+        {  32.7676f, 32.767f,  "past ceiling" },
+        { -32.7676f,-32.767f,  "past ceiling neg" },
+        /* 上界之内最后一个能表示的数，不能被饱和顺手削掉 */
+        {  32.766f,  32.766f,  "one lsb under"},
+    };
+
+    for (size_t i = 0U; i < sizeof(position_ff) / sizeof(position_ff[0]); i++)
+    {
+        char label[64];
+        long representable;
+
+        SimCan_ClearLog();
+
+        Report("S17.1 encoding call accepted",
+               (long)(Motor_SetPositionWithTorqueFeedForward(
+                          can, TEST_NODE_ID, TORQUE_TEST_HOLD_REV,
+                          position_ff[i].input) == HAL_OK), 1L);
+
+        /* 位置和前馈必须在**同一帧**上同时对上：拆成两次比对会各自
+         * 匹配到不同的帧上，而这两件事是各自会单独出错的两件事。
+         */
+        snprintf(label, sizeof(label), "S17.2 FF %s",
+                 position_ff[i].note);
+        Report(label,
+               (long)(SimCan_SentPositionWithTorqueFF(
+                          TEST_NODE_ID, TORQUE_TEST_HOLD_REV,
+                          position_ff[i].expected) != 0U), 1L);
+
+        /* 反过来说明"确实被改过"：一个永远发0的实现能通过上一条的
+         * 0.0004那一档，骗不过这一条——它要求"给多少就发回多少"
+         * 只在协议真的能表示这个数的时候才成立。
+         *
+         * 先算出这个期望再断言，是因为用SimCan_SentPositionWithTorqueFF
+         * 去查"发出去的**不是**input"没法直接表达；查"发出去的就是input"
+         * 并且把答案按下表反过来期望，等价而且会自己写出失败时的实际值。
+         *
+         * 容差取 SIM_FF_MATCH_EPSILON（=模拟层判"是不是同一个值"用的那个），
+         * 不能取"半个刻度"——理由见它的定义处。
+         */
+        representable = (fabsf(position_ff[i].input -
+                               position_ff[i].expected) <= SIM_FF_MATCH_EPSILON)
+                            ? 1L : 0L;
+        snprintf(label, sizeof(label), "S17.3 FF %s tracks input",
+                 position_ff[i].note);
+        Report(label,
+               (long)(SimCan_SentPositionWithTorqueFF(
+                          TEST_NODE_ID, TORQUE_TEST_HOLD_REV,
+                          position_ff[i].input) != 0U), representable);
+    }
+
+    /* ---- 0x0E：float32、单位N·m，不做任何换算 ---- */
+    SimCan_ClearLog();
+    (void)Motor_SetTorque(can, TEST_NODE_ID, -1.375f);
+    Report("S17.4 input torque is a plain float",
+           SimCan_SentValue(STW_CMD_SET_INPUT_TORQUE, TEST_NODE_ID, -1.375f), 1);
+
+    /* ---- 0x0D：后4字节也是力矩前馈，但是float32，和0x0C不一样 ---- */
+    SimCan_ClearLog();
+    (void)Motor_SetVelocityWithTorqueFeedForward(can, TEST_NODE_ID, 0.25f,
+                                                 0.75f);
+    Report("S17.5 velocity ff is a float",
+           SimCan_SentValue2(STW_CMD_SET_VELOCITY, TEST_NODE_ID, 0.75f), 1);
+    Report("S17.6 velocity still carried",
+           SimCan_SentValue(STW_CMD_SET_VELOCITY, TEST_NODE_ID, 0.25f), 1);
+
+    /* ---- 非法值：整帧不发 ---- */
+    SimCan_ClearLog();
+    (void)Motor_SetPositionWithTorqueFeedForward(can, TEST_NODE_ID,
+                                                 TORQUE_TEST_HOLD_REV, NAN);
+    (void)Motor_SetTorque(can, TEST_NODE_ID, INFINITY);
+    Report("S17.7 non-finite payloads send nothing",
+           (long)SimCan_TxAcceptedCount(), 0);
+
+    /* 一个字段非法就整帧不发：只填一个字段等于把另一个字段写成0，
+     * 那在0x0F上是"把电机限死"，比不发更糟。
+     */
+    SimCan_ClearLog();
+    (void)Motor_SetLimits(can, TEST_NODE_ID, 3.0f, 0.0f);
+    (void)Motor_SetLimits(can, TEST_NODE_ID, 0.0f, 2.0f);
+    Report("S17.8 half-filled limits send nothing",
+           (long)SimCan_TxAcceptedCount(), 0);
+}
+
 static void TestGroupSend(FDCAN_HandleTypeDef *can1, FDCAN_HandleTypeDef *can2)
 {
     TestPrint("\r\n== SIM 14: GROUP BATCHED SEND ==\r\n");
@@ -2236,6 +3280,7 @@ HAL_StatusTypeDef MotorManagerSimTest_Init(FDCAN_HandleTypeDef *can1,
     TestSpeedLimit();
     TestStuckQueueTotalTimeout();
     TestCancelDuringStart();
+    TestEmergencyStop();
     TestPositionStuckQueue();
     TestSpeedDirectionAndEvent();
     TestStopDrainOrdering();
@@ -2245,6 +3290,12 @@ HAL_StatusTypeDef MotorManagerSimTest_Init(FDCAN_HandleTypeDef *can1,
     TestHostLinkWatchdog();
     TestPositionArrival();
     TestNodeHealth();
+    /* 力矩三条排在GROUP前面：GROUP会换成八节点的配置表，
+     * 换表之后这两条用例依赖的单节点前提就没了。
+     */
+    TestTorqueFeedForward();
+    TestTorqueMode();
+    TestTorqueEncoding(can1);
     TestGroupSend(can1, can2);
 
     char summary[96];

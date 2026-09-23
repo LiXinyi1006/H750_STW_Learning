@@ -59,6 +59,9 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # 用户代码分层：板级CAN/串口 -> STW设备驱动 -> 电机管理 -> 应用入口。
     ${BOARD_CAN_SOURCE}
     00ProjectRoot/0_BoardBSP/UART/bsp_uart.c
+    # 板载按键：急停的触发源。三个应用入口里只有串口应用会去取按键状态，
+    # 但文件本身与CAN实现无关，放在公共列表里省得以后多一处开关。
+    00ProjectRoot/0_BoardBSP/Key/bsp_key.c
     00ProjectRoot/1_Devices/STW_Motor/stw_motor.c
     00ProjectRoot/4_Application/MotorManager/motor_config.c
     00ProjectRoot/4_Application/MotorManager/motor_manager.c
@@ -68,6 +71,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     00ProjectRoot/0_BoardBSP/FDCAN
     00ProjectRoot/0_BoardBSP/UART
+    00ProjectRoot/0_BoardBSP/Key
     00ProjectRoot/1_Devices/STW_Motor
     00ProjectRoot/4_Application/MotorManager
 )

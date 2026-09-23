@@ -22,6 +22,7 @@
 #include "stm32h7xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "bsp_key.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -213,5 +214,18 @@ void USART1_IRQHandler(void)
 }
 
 /* USER CODE BEGIN 1 */
+
+/**
+  * @brief 板载用户按键所在的外部中断线（EXTI15_10覆盖第10~15线）。
+  *
+  * 按键没有配进.ioc，所以这个处理函数由本段手工维护，CubeMX重新生成不会覆盖它。
+  * 引脚和具体动作都在bsp_key.c里，这里只做转发。
+  * 若以后在CubeMX里把PC13配成GPIO_EXTI13，CubeMX会另生成一个同名函数，
+  * 那时要把它删掉、保留这一段，否则会重定义。
+  */
+void EXTI15_10_IRQHandler(void)
+{
+  BSP_Key_IRQHandler();
+}
 
 /* USER CODE END 1 */

@@ -67,6 +67,9 @@ static const char *ResultName(MotorManager_Result result)
         case MOTOR_MGR_REJECTED_TARGET:       return "TARGET";
         case MOTOR_MGR_REJECTED_TX_BUSY:      return "TX_BUSY";
         case MOTOR_MGR_REJECTED_TX_ERROR:     return "TX_ERROR";
+        case MOTOR_MGR_REJECTED_ESTOP:        return "ESTOP";
+        case MOTOR_MGR_REJECTED_PROBE_RANGE:  return "PROBE_RANGE";
+        case MOTOR_MGR_REJECTED_NO_HOLD:      return "NO_HOLD";
         default:                              return "?";
     }
 }
@@ -305,6 +308,19 @@ static void RunNotReadyTests(void)
            MotorManager_SetZero(8U), MOTOR_MGR_REJECTED_NOT_INIT);
     Report("A12 SetPosition",
            MotorManager_SetPosition(8U, 10.0f), MOTOR_MGR_REJECTED_NOT_INIT);
+
+    /* 力矩三条走的是新加的一条支路，最容易漏掉的就是就绪判断——
+     * 它排在别的门控前面，漏了的话未就绪时返回值会变成BUSY或NEEDS_P，
+     * 看上去像"参数不对"，而实际是模块根本没起来。
+     */
+    Report("A12a ProbeTorqueFF",
+           MotorManager_ProbeTorqueFeedForward(8U, 0.5f, 300U),
+           MOTOR_MGR_REJECTED_NOT_INIT);
+    Report("A12b StartTorqueMode",
+           MotorManager_StartTorqueMode(8U, 0.5f, 300U, 2.0f),
+           MOTOR_MGR_REJECTED_NOT_INIT);
+    Report("A12c ClearTorque",
+           MotorManager_ClearTorque(8U), MOTOR_MGR_REJECTED_NOT_INIT);
 
     /* 停止接口允许对离线节点下发，但未就绪时没有可用句柄，同样必须拒绝 */
     Report("A13 RequestStop",
@@ -608,6 +624,58 @@ static void RestoreDefaultConfig(FDCAN_HandleTypeDef *can1,
     Report("E7  node 1 configured", MotorManager_IsNodeConfigured(1U), 1);
 }
 
+/* ------------------------------------------------------------------
+ * 急停锁存：只验管理层内部的那个标志，一帧都不发
+ *
+ * 这些用例能进自检，是因为急停的判据与电机状态无关：锁存期间四个入口
+ * 一律先报急停。所以现场接了几台、电机处在什么状态都不影响断言——
+ * 这和别的用例不一样，那些都要先构造出一个特定状态才能测。
+ *
+ * 板载按键本身在这里按不到（本阶段跑在Init里，主循环还没进），
+ * "按键→锁存"那一段只能在实物上验；这里验的是锁存之后管理层的表现，
+ * 以及解除之后它是否真的回到了按各自状态判断。
+ * ------------------------------------------------------------------ */
+static void RunEmergencyStopTests(void)
+{
+    TestPrint("\r\n== PHASE F: EMERGENCY STOP LATCH ==\r\n");
+
+    Report("F1  not latched at start",
+           MotorManager_IsEmergencyStopped(), 0);
+
+    MotorManager_RequestEmergencyStop();
+
+    Report("F2  latched", MotorManager_IsEmergencyStopped(), 1);
+
+    /* 四个入口都要在各自的状态检查之前先报急停：急停期间那些条件
+     * （没按P、没有零点、停止未确认）往往同时成立，随便挑一条先报出来
+     * 会把操作者引到错的方向上。
+     */
+    Report("F3  StartPosition",
+           MotorManager_StartPosition(1U), MOTOR_MGR_REJECTED_ESTOP);
+    Report("F4  StartVelocity",
+           MotorManager_StartVelocity(1U, 0.0f), MOTOR_MGR_REJECTED_ESTOP);
+    Report("F5  SetPosition",
+           MotorManager_SetPosition(1U, 0.0f), MOTOR_MGR_REJECTED_ESTOP);
+    Report("F6  SetZero",
+           MotorManager_SetZero(1U), MOTOR_MGR_REJECTED_ESTOP);
+
+    /* 重复请求只该保持锁存，不该把状态翻回去，也不该再报一次事件 */
+    MotorManager_RequestEmergencyStop();
+    Report("F7  still latched", MotorManager_IsEmergencyStopped(), 1);
+
+    MotorManager_ClearEmergencyStop();
+    Report("F8  cleared", MotorManager_IsEmergencyStopped(), 0);
+
+    /* 解除之后必须回到正常的检查顺序上，否则"解除"只是个说法。
+     * 这里故意给一个超限速度：它必然停在速度上限那条检查上，
+     * 于是同时证明了两件事——急停那道门真的开了，而且排在它后面的
+     * 检查还在原来的次序上（放到急停之前就会先报SPEED_LIMIT）。
+     * 超限是一帧都不发的拒绝，自检期间不可能让电机转起来。
+     */
+    Report("F9  normal checks resume",
+           MotorManager_StartVelocity(1U, 99.0f), MOTOR_MGR_REJECTED_SPEED_LIMIT);
+}
+
 HAL_StatusTypeDef MotorManagerSelfTest_Init(FDCAN_HandleTypeDef *can1,
                                             FDCAN_HandleTypeDef *can2,
                                             UART_HandleTypeDef *uart)
@@ -638,6 +706,16 @@ HAL_StatusTypeDef MotorManagerSelfTest_Init(FDCAN_HandleTypeDef *can1,
     RunEightNodeBindingTests(can1, can2);
     RunBadConfigRejectTests(can1, can2);
     RestoreDefaultConfig(can1, can2);
+
+    /* 急停只能放在这里：它要求管理模块已经就绪（阶段D结束时故意是未就绪的），
+     * 所以必须排在阶段E之后。
+     *
+     * 代价是它会调用RequestStopAll给八台登记停止流程，而这些登记只有
+     * 再来一次Init才清得掉。本阶段是最后一个、且自检里没有任何地方推进
+     * 状态机（MotorManagerSelfTest_Process是空的），登记就停在"已排队、
+     * 未发送"上——一帧都发不出去，测试结束也不影响任何东西。
+     */
+    RunEmergencyStopTests();
 
     char summary[80];
     snprintf(summary, sizeof(summary),

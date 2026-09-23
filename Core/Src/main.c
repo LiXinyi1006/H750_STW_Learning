@@ -28,6 +28,7 @@
 #else
 #include "motor_test.h"
 #endif
+#include "bsp_key.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -110,6 +111,13 @@ int main(void)
   MX_FDCAN1_Init();
   MX_FDCAN2_Init();
   /* USER CODE BEGIN 2 */
+  /* 板载按键在这里初始化，不放进任何一个应用入口：
+   * 它是"板子怎么接的"，不是"应用拿它做什么"。三个入口都开，
+   * 自检/模拟测试不取这个标志，等于没用上，也没有副作用。
+   * 越早开越好——从开机到应用初始化之间按下的那一下不该丢。
+   */
+  BSP_Key_Init();
+
   /* 用户应用入口：初始化CAN接收并显示串口指令。
    * 打开MOTOR_MANAGER_SELFTEST时换成管理层的直接调用自检，
    * 它不解析串口命令，只用来验证管理层的守卫本身是否生效。

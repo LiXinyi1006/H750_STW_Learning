@@ -38,11 +38,47 @@
  * 两道保护都只上报事件、只登记停止，不做任何自动恢复——保护停机之后
  * 必须由操作者确认现场再启动。
  *
+ * 除这两道自动保护外还有一道**人工急停**（RequestEmergencyStop）：
+ * 触发源是操作者，不是某个条件，所以它不挑对象、对全部已配置节点生效，
+ * 而且要显式解除才能重新启动。三者走的是同一条停止路径。
+ *
  * 位置模式另有到位跟踪：显式下发的目标会被跟到"在容差内且停稳"为止，
  * 超时未到和被外力推走都通过事件上报。这三个事件**只报不做**，
  * 与上面两道保护的"报完就停"正好相反，原因见MotorManager_Status里
  * position_arrived那段。容差、稳多久、超时多久都是本模块的固定参数，
  * 不对外开放配置——现场要改就改motor_manager.c顶部的具名常量。
+ *
+ * ------------------------------------------------------------------
+ * 力矩：两条路，都在本模块里做门控，都不允许绕过
+ *
+ * 设备层已经把帧的编码做好了（Motor_SetPositionWithTorqueFeedForward /
+ * Motor_SetTorqueMode / Motor_SetTorque / Motor_SetLimits），但**帧怎么发、
+ * 什么时候能发、什么时候必须收手**全在这里。理由和前几轮一样：
+ * 一条绕开状态检查的发送路径等于没有保护，BURST就是那个反面教材。
+ *
+ *   **力矩前馈探针**（ProbeTorqueFeedForward）
+ *     位置模式保持中，在0x0C的后两字节里带一个力矩。驱动器自己的位置环
+ *     仍然是主机，前馈只是叠加在上面——最坏结果是位置被顶偏，不会持续出力。
+ *     用途是**量出符号、量级、以及力矩算电机轴还是输出轴**这三个未知。
+ *
+ *   **纯力矩模式探针**（StartTorqueMode）
+ *     切到control_mode=1，驱动器不再管位置。这一条没有任何一层会自动收手：
+ *     参数错了、链路断了、STM32挂了，结果都是"一直推"。
+ *     所以它的进入序列**自带限流**（先0x0F压住电流上限再进模式），
+ *     退出**自带归零**（先0x0E给0再登记停止），并且在本模块里多挂了一道
+ *     **转速越限**判定（驱动器侧那道vel_limit在力矩模式下不一定生效）。
+ *
+ * 两者共用"当前生效的力矩"这一个状态，因为它们不可能同时存在：
+ * 前馈要求位置模式保持中，力矩模式要求已经切出位置模式。
+ *
+ * 力矩生效期间，四个控制入口（StartPosition/StartVelocity/SetPosition/
+ * SetZero）一律拒绝，必须先撤下力矩。停止、急停、掉线、驱动器报错、
+ * 反馈过期、角度越限、转速越限——任何一条都会立刻撤下力矩，
+ * 并把原因通过*_ENDED事件报出去。
+ *
+ * **力矩撤下和"停下来"是两件事**：撤下只是发一帧把力矩置0，
+ * 电机仍可能被负载推动；要真正停住得走停止流程。本模块在撤下之后
+ * 一律登记停止，除非停止流程本来就已经在跑。
  */
 
 /* 配置表容量上限，应用层用它给"一次涉及多台电机"的数组定长。 */
@@ -88,6 +124,18 @@ typedef enum
     MOTOR_MGR_REJECTED_TX_BUSY,       /* CAN发送队列满，本帧没发出去，可重发 */
     MOTOR_MGR_REJECTED_TX_ERROR,      /* CAN发送失败，重发不会成功 */
     MOTOR_MGR_REJECTED_GROUP_BUSY,    /* 上一组GROUP目标还在发送中，先等它结束 */
+    /* 急停已锁存，除了"继续停"之外一切控制请求都被拒绝。
+     * 追加在末尾而不是插进上面某一组：下面几个拒绝原因是按"检查顺序"排的，
+     * 但这一条不属于那个顺序——它先于所有其它检查成立，谁来了都挡。
+     * 放末尾也顺带避免改动已有取值的数值。
+     */
+    MOTOR_MGR_REJECTED_ESTOP,         /* 急停锁存中，必须先解除才能重新启动 */
+
+    /* 力矩探针。同样追加在末尾：它们和上面那批不是一个检查顺序上的东西，
+     * 而且这样不动已有取值的数值。
+     */
+    MOTOR_MGR_REJECTED_PROBE_RANGE,   /* 力矩/持续时长/电流上限超出探针允许范围 */
+    MOTOR_MGR_REJECTED_NO_HOLD,       /* 没有可用的位置保持点（没按过P，或P的保持帧没发出去） */
 } MotorManager_Result;
 
 /* 启动流程被取消的原因。
@@ -111,6 +159,40 @@ typedef enum
     MOTOR_MGR_RELEASE_HEARTBEAT_LOST, /* 心跳超时，驱动器状态未知 */
     MOTOR_MGR_RELEASE_LEFT_CLOSED_LOOP, /* 自行退出了闭环 */
 } MotorManager_ReleaseReason;
+
+/* 力矩被撤下的原因，随TORQUE_FF_ENDED / TORQUE_MODE_ENDED给出。
+ * 前馈和力矩模式共用这一套：两者的触发条件几乎一一对应，
+ * 分开两套只会让应用层多写一个switch。
+ */
+typedef enum
+{
+    MOTOR_MGR_TORQUE_END_EXPIRED = 0,   /* 到了申请时给的时长，自动收手 */
+    MOTOR_MGR_TORQUE_END_REQUESTED,     /* 操作者显式撤下 */
+    MOTOR_MGR_TORQUE_END_STOPPED,       /* 停止流程已经在跑（含急停、X、STOP ALL） */
+    MOTOR_MGR_TORQUE_END_ANGLE_LIMIT,   /* 越过该电机配置的角度限位 */
+    MOTOR_MGR_TORQUE_END_VEL_LIMIT,     /* 转速越过该电机配置的速度上限 */
+    MOTOR_MGR_TORQUE_END_FEEDBACK_LOST, /* 位置反馈不新鲜 */
+    MOTOR_MGR_TORQUE_END_OFFLINE,       /* 心跳超时，节点失联 */
+    MOTOR_MGR_TORQUE_END_AXIS_ERROR,    /* 驱动器上报错误 */
+    MOTOR_MGR_TORQUE_END_LEFT_CLOSED_LOOP, /* 驱动器自己退出了闭环 */
+    MOTOR_MGR_TORQUE_END_ABORTED,       /* 进入序列中途失败，力矩从来没生效过 */
+} MotorManager_TorqueEndReason;
+
+/* 力矩当前处在哪个阶段。
+ *
+ * 只有三种**持续**状态，没有"正在撤下"这一档：撤下是同步做完的
+ * ——发一帧置0、上报、登记停止，一轮里走完。撤不掉那一帧不重试，
+ * 因为紧接着的停止流程发的是IDLE，它本身就让电机断力；
+ * 真发不出去时停止流程会如实报STOP_UNCONFIRMED，那是已有的、更准的信号。
+ * 再自造一个"正在撤"的状态只会多一个和停止流程打架的东西。
+ */
+typedef enum
+{
+    MOTOR_MGR_TORQUE_NONE = 0,      /* 没有力矩在下发 */
+    MOTOR_MGR_TORQUE_FF_ACTIVE,     /* 前馈生效中，位置环仍是主机 */
+    MOTOR_MGR_TORQUE_MODE_ARMING,   /* 力矩模式进入序列推进中，**力矩还没出力** */
+    MOTOR_MGR_TORQUE_MODE_ACTIVE,   /* 力矩模式生效中，位置环已经不在 */
+} MotorManager_TorquePhase;
 
 /* 异步事件。全部在主循环上下文由事件回调送出。 */
 typedef enum
@@ -191,6 +273,30 @@ typedef enum
     MOTOR_MGR_EVENT_NODE_ONLINE,            /* 收到心跳（首次上线或掉线后回来） */
     MOTOR_MGR_EVENT_AXIS_ERROR,             /* 驱动器上报了新的错误码 */
     MOTOR_MGR_EVENT_FEEDBACK_LOST,          /* 位置反馈超时；速度模式下已登记停止 */
+
+    /* 急停。锁存那一刻对每台"还有运行请求"的电机各送一条，之后不再重复送——
+     * 去抖沿用stop_step，和另两道保护同一个路子。
+     *
+     * 看到它之后紧接着还会收到STOP_SCHEDULED/STOP_ALREADY_PENDING，
+     * 停止是否真的完成仍然只看IDLE_CONFIRMED。
+     * **急停的解除不发事件**：解除是操作者的动作，他自己知道，
+     * 这里再送一条只是把"我刚刚按的按钮"回声一遍。
+     * 上位机要确认解除成功，查MotorManager_IsEmergencyStopped即可。
+     */
+    MOTOR_MGR_EVENT_EMERGENCY_STOP,
+
+    /* 力矩。APPLIED在那一帧真的入队之后才报（和SPEED_READY同一条规矩：
+     * 请求被受理不等于帧发出去了），ENDED报的是"力矩已经不再下发了"，
+     * 原因见torque_end_reason。
+     *
+     * ENDED之后**通常还会跟着一条STOP_SCHEDULED**：撤下力矩和停住电机
+     * 是两件事，本模块撤下之后一律登记停止。已经停在停止流程里的
+     * （原因STOPPED）不会再登记一次，那时看到的是STOP_ALREADY_PENDING。
+     */
+    MOTOR_MGR_EVENT_TORQUE_FF_APPLIED,      /* 力矩前馈已下发 */
+    MOTOR_MGR_EVENT_TORQUE_FF_ENDED,        /* 力矩前馈已撤下 */
+    MOTOR_MGR_EVENT_TORQUE_MODE_APPLIED,    /* 已进入力矩模式并给出第一个力矩 */
+    MOTOR_MGR_EVENT_TORQUE_MODE_ENDED,      /* 力矩模式已退出 */
 } MotorManager_Event;
 
 /* 事件负载。未使用到的字段一律为0。 */
@@ -250,6 +356,21 @@ typedef struct
      * 用uint8_t而不是枚举类型，是为了不把控制接口的返回码类型拖进事件负载里。
      */
     uint8_t reject_reason;
+
+    /* 四个力矩事件使用。
+     *
+     * torque_nm是两个方向都**没有**换算过的原样值——和STOP ALL那批一样，
+     * 这里给的是"我们申请的那个数"，不是"驱动器实际出了多大的力"。
+     * 那两件事差一个torque_constant和一个减速比，都还没标定过。
+     *
+     * ENDED事件里torque_nm是**被撤下的那个值**，torque_elapsed_ms是它
+     * 实际生效了多久。这两个数放在一起才说明白"撤的时候身上还带着多大力"。
+     * APPLIED事件里torque_elapsed_ms恒为0。
+     */
+    float    torque_nm;
+    uint16_t torque_elapsed_ms;
+    /* MotorManager_TorqueEndReason，只有两个ENDED事件用它。 */
+    uint8_t  torque_end_reason;
 } MotorManager_EventInfo;
 
 /* 事件回调。在主循环上下文同步执行，实现里只做非阻塞输出。 */
@@ -331,6 +452,15 @@ typedef struct
     uint8_t  position_arrived;    /* 1=已到位（在容差内且停稳） */
     float    position_target_deg; /* 最近一次成功下发的目标，度，关节方向 */
     float    position_error_deg;  /* 当前角度与目标的差，度。无目标时为0 */
+
+    /* ---- 力矩 ----
+     * torque_nm是**我们申请的那个数**，不是驱动器实际出了多大的力——
+     * 两者差一个torque_constant和一个减速比，都还没标定。
+     * 想知道"到底出没出力、出了多少"要看电源电流或者0x014 Get_Iq。
+     */
+    uint8_t  torque_phase;        /* MotorManager_TorquePhase */
+    float    torque_nm;           /* 当前下发的力矩，N·m，关节方向。没有时为0 */
+    uint32_t torque_remaining_ms; /* 距到期还有多久。没有力矩时为0 */
 } MotorManager_Status;
 
 /* 总线诊断副本。只读寄存器，不发送任何帧。 */
@@ -574,6 +704,92 @@ MotorManager_Result MotorManager_SetZero(uint8_t node_id);
  */
 MotorManager_Result MotorManager_SetPosition(uint8_t node_id, float angle_deg);
 
+/* ------------------------------------------------------------------
+ * 力矩
+ *
+ * 探针的允许范围放在头文件里，因为它是**接口契约的一部分**：
+ * 调用方必须知道合法区间才能传对参数。真正可调的是motor_manager.c
+ * 顶部那几个以TORQUE_开头的常量，这里只是把它们摊开给应用层看。
+ * ------------------------------------------------------------------ */
+
+/* 探针允许的最大力矩，N·m。**这个数不是"安全力矩"**，
+ * 是一个"小到推不动关节、又能看出有没有出力"的量级上界：
+ * 电机铭牌额定5N·m、峰值11N·m（见交付说明25.2），2N·m在上界之内。
+ */
+#define MOTOR_MANAGER_TORQUE_MAX_NM   2.0f
+/* 探针允许的持续时长，毫秒。上限压着"人来得及反应"这条线，
+ * 不是压着驱动器或电机的极限。
+ */
+#define MOTOR_MANAGER_TORQUE_MIN_MS   50U
+#define MOTOR_MANAGER_TORQUE_MAX_MS   10000U
+/* 进力矩模式时要压下去的电流上限，安培。
+ * 下限不能是0：0等于把电机限死，看上去和"没接线"一模一样。
+ */
+#define MOTOR_MANAGER_TORQUE_MIN_A    0.5f
+#define MOTOR_MANAGER_TORQUE_MAX_A    5.0f
+
+/* 力矩前馈探针：在位置保持中叠加一个力矩，持续duration_ms后自动归零。
+ *
+ * **这是两条力矩路线里安全的一条**：驱动器自己的位置环仍然是主机，
+ * 前馈只是叠在它的输出之上。最坏结果是位置被顶偏，不会持续出力。
+ * 用途是把三个还没验证过的未知量出来——力矩的符号、量级，
+ * 以及它算电机轴还是输出轴（见交付说明25.3）。
+ *
+ * 受理条件比SetPosition更严，除了它那一整套之外还要：
+ *   - 该电机当前没有力矩在下发（前馈和力矩模式互斥）；
+ *   - **没有正在跟踪的位置目标**。正在往某个角度走的时候加前馈，
+ *     量到的是"位置环输出+前馈"的合成结果，分不出前馈自己的大小；
+ *     而且这时转速本来就高，转速越限判定会误报。
+ *
+ * torque_nm为负表示反方向，**第一次给之前不要假定哪个方向是"抬"**。
+ * duration_ms到点自动撤下，不需要调用方盯着；提前撤下用ClearTorque。
+ *
+ * 返回ACCEPTED_SENT表示那一帧真的入队了，之后会收到TORQUE_FF_APPLIED。
+ * 撤下时收到TORQUE_FF_ENDED，原因见torque_end_reason。
+ */
+MotorManager_Result MotorManager_ProbeTorqueFeedForward(
+    uint8_t node_id,
+    float torque_nm,
+    uint32_t duration_ms);
+
+/* 撤下当前生效的力矩前馈或力矩模式，并登记一次停止。
+ *
+ * 已经不在生效中的返回REJECTED_ARG。返回到ACCEPTED就表示力矩**已经**
+ * 从本模块的状态里撤掉了——但"撤掉"和"电机不再出力"之间还有一层：
+ * 撤下那一帧是尽力而为的，发不出去不重试也不报错（理由见TorquePhase的注释）。
+ * 紧接着的停止流程会发IDLE，它才是真正让电机断力的那一步；
+ * 那一步的结果由STOP_CONFIRMED/STOP_UNCONFIRMED如实报告。
+ *
+ * 正常路径不需要调它：到期会自动撤，停止/急停/掉线也会撤。
+ */
+MotorManager_Result MotorManager_ClearTorque(uint8_t node_id);
+
+/* 纯力矩模式探针：切到control_mode=1，直接给力矩，持续duration_ms。
+ *
+ * **这是危险的那一条**。驱动器不再管位置，没有任何一层会自动收手：
+ * 参数错了、链路断了、STM32挂了，结果都是"一直推"。
+ * 所以它的进入序列自带限流（先压current_lim再进模式），
+ * 退出自带归零（先给0力矩再登记停止）。
+ *
+ * 受理条件：必须在**位置保持**中（先按P），即关节已经在闭环里被人控制着。
+ * 一旦受理，位置模式就被放弃（position_requested清零）——
+ * 力矩模式结束后回到IDLE，想回位置保持要重新按P。
+ *
+ * current_lim_a是**必须**的，没有默认值：给的数在进模式之前就发给驱动器。
+ * 驱动器侧那道vel_limit在力矩模式下不一定生效
+ * （取决于enable_torque_mode_vel_limit，CAN改不了），所以本模块
+ * 另外挂了一道转速越限判定，阈值取该电机配置的速度上限。
+ *
+ * **进力矩模式会让关节先变软**：进入序列是IDLE→切模式→给0力矩→闭环，
+ * 所以从闭环那一刻到给上力矩之间，电机是不出力的。
+ * 有重力负载的关节会往下掉。这不是缺陷，是"接管位置环"的代价。
+ */
+MotorManager_Result MotorManager_StartTorqueMode(
+    uint8_t node_id,
+    float torque_nm,
+    uint32_t duration_ms,
+    float current_lim_a);
+
 /* 一次下发多台电机的目标，用于GROUP。
  * targets/count：目标数组及其个数，count不能超过配置的节点数。
  *
@@ -636,6 +852,58 @@ MotorManager_Result MotorManager_RequestStop(uint8_t node_id);
  * 同步接口，异步结果同样只看事件。
  */
 uint8_t MotorManager_RequestStopAll(void);
+
+/* ------------------------------------------------------------------
+ * 急停
+ *
+ * 这是**软件**急停：它依赖本模块还在跑、CAN还在发。
+ * 它挡不住"MCU已经卡死"和"驱动器自己失控"这两种情况——那两种只有
+ * 切断驱动器动力电的硬件回路才挡得住。两条都要有，不是二选一。
+ *
+ * 为什么放在管理层而不是按键那一侧：急停要做的事和另两道运行期保护
+ * 完全一样（登记停止、取消在途的启动、等IDLE确认），只是触发源不同。
+ * 把这个动作再实现一遍，等于给"怎么停下来"留了第二条路径，
+ * 而两条路径迟早会不一致——不一致的那一天，其中一条是错的。
+ *
+ * 和另两道保护的关键区别：**急停不挑对象**。
+ * 越限和主机失联都是"某个条件成立"，所以只对runnning中的电机动手；
+ * 急停是"人说要停"，它没有任何理由相信任何一台电机的软件状态是对的，
+ * 所以它请求停止的范围是**全部已配置节点**（仍然受"从没出现过就不发帧"
+ * 那道保护约束，见RequestStopAll）。
+ *
+ * 和另两道保护一样：只锁存、只登记停止，**不做任何自动恢复**。
+ * 解除之后所有电机都停在IDLE、且位置模式下零点仍在，
+ * 但一切重新启动都要操作者显式下命令。
+ * ------------------------------------------------------------------ */
+
+/* 请求急停：置锁存标记，并对全部已配置节点登记停止流程。
+ * 重复调用无副作用（停止流程已在处理中的不会重复登记）。
+ *
+ * 本接口**不检查参数、不检查在线、不看是否已经在停**——它是最后一道
+ * 操作者意图，任何前置判断都可能正好挡住那一次真正的急停。
+ * 唯一的前置条件仍然是模块已就绪（未就绪时没有可用的总线句柄）。
+ * 同步接口，异步结果看事件和IDLE_CONFIRMED。
+ */
+void MotorManager_RequestEmergencyStop(void);
+
+/* 解除急停锁存，之后允许重新启动。
+ *
+ * **本接口只清标记，不判断现场是否安全**——那是操作者的责任，
+ * 也是为什么它必须是一个显式的、单独的调用，而不是"再按一下按键"：
+ * 同一个按键既锁存又解除，等于给误触留了个入口。
+ *
+ * 调用方若从物理按键解除，应当先确认按键已经松开（电平判断），
+ * 否则会出现"手还按着，锁存却解除了"这一瞬间。
+ *
+ * 已登记的停止流程不受影响，会照常走完。
+ * 同步、不发送任何CAN帧。
+ */
+void MotorManager_ClearEmergencyStop(void);
+
+/* 急停是否处于锁存状态。返回1表示所有控制接口（停止除外）都会被拒绝。
+ * 同步、只读。
+ */
+uint8_t MotorManager_IsEmergencyStopped(void);
 
 /* ------------------------------------------------------------------
  * 主机链路看门狗

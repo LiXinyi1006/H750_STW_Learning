@@ -9,6 +9,14 @@
 #define SIM_CMD_SET_AXIS_STATE  0x07U
 #define SIM_CMD_SET_VELOCITY    0x0DU
 #define SIM_CMD_SET_POSITION    0x0CU
+#define SIM_CMD_SET_INPUT_TORQUE 0x0EU
+#define SIM_CMD_SET_LIMITS      0x0FU
+
+/* 0x0C后4字节里力矩前馈的编码：int16、单位0.001N·m。
+ * 这里按协议解一遍，而不是直接读设备层的宏——模拟层要能独立地
+ * 判断"发出去的字节对不对"，读被测代码的宏就成了自己证明自己。
+ */
+#define SIM_TORQUE_FF_SCALE     0.001f
 
 /* 浮点比较容差：用例给的目标值经过减速比和方向换算，
  * 不能用==比较。
@@ -174,6 +182,46 @@ uint8_t SimCan_SentValue(uint8_t cmd, uint8_t node_id, float value)
     return 0U;
 }
 
+uint8_t SimCan_SentValue2(uint8_t cmd, uint8_t node_id, float value2)
+{
+    for (uint32_t i = 0U; i < log_count; i++)
+    {
+        if (tx_log[i].cmd != cmd) continue;
+        if (tx_log[i].node_id != node_id) continue;
+        if (fabsf(tx_log[i].value2 - value2) <= SIM_VALUE_EPSILON) return 1U;
+    }
+    return 0U;
+}
+
+uint8_t SimCan_SentPositionWithTorqueFF(uint8_t node_id, float position_rev,
+                                        float torque_nm)
+{
+    for (uint32_t i = 0U; i < log_count; i++)
+    {
+        if (tx_log[i].cmd != SIM_CMD_SET_POSITION) continue;
+        if (tx_log[i].node_id != node_id) continue;
+        if (fabsf(tx_log[i].value - position_rev) > SIM_VALUE_EPSILON) continue;
+        if (fabsf(tx_log[i].value2 - torque_nm) <= SIM_VALUE_EPSILON) return 1U;
+    }
+    return 0U;
+}
+
+uint8_t SimCan_LastValue(uint8_t cmd, uint8_t node_id, float *out)
+{
+    if (out == NULL) return 0U;
+    *out = NAN;
+
+    for (uint32_t i = log_count; i > 0U; i--)
+    {
+        if (tx_log[i - 1U].cmd != cmd) continue;
+        if (tx_log[i - 1U].node_id != node_id) continue;
+
+        *out = tx_log[i - 1U].value;
+        return 1U;
+    }
+    return 0U;
+}
+
 uint8_t SimCan_SentAxisState(uint8_t node_id, uint8_t axis_state)
 {
     for (uint32_t i = 0U; i < log_count; i++)
@@ -241,12 +289,32 @@ HAL_StatusTypeDef BSP_CAN_Send(FDCAN_HandleTypeDef *can, uint32_t id,
         record->node_id = (uint8_t)(id >> 5U);
         record->bus_index = bus;
         record->value = 0.0f;
+        record->value2 = 0.0f;
 
         /* 带float负载的命令把负载也记下来，用来比对换算结果 */
-        if ((record->cmd == SIM_CMD_SET_VELOCITY ||
-             record->cmd == SIM_CMD_SET_POSITION) && length >= 4U)
+        if (record->cmd == SIM_CMD_SET_VELOCITY && length >= 8U)
         {
             memcpy(&record->value, data, sizeof(float));
+            /* 0x0D的后4字节是float32、单位N·m，和0x0C的int16不是一回事 */
+            memcpy(&record->value2, data + 4, sizeof(float));
+        }
+        else if (record->cmd == SIM_CMD_SET_POSITION && length >= 8U)
+        {
+            memcpy(&record->value, data, sizeof(float));
+
+            /* 后4字节是两个int16，力矩前馈在后面那一个 */
+            int16_t milli = 0;
+            memcpy(&milli, data + 6, sizeof(milli));
+            record->value2 = (float)milli * SIM_TORQUE_FF_SCALE;
+        }
+        else if (record->cmd == SIM_CMD_SET_INPUT_TORQUE && length >= 4U)
+        {
+            memcpy(&record->value, data, sizeof(float));
+        }
+        else if (record->cmd == SIM_CMD_SET_LIMITS && length >= 8U)
+        {
+            memcpy(&record->value, data, sizeof(float));
+            memcpy(&record->value2, data + 4, sizeof(float));
         }
         else if (record->cmd == SIM_CMD_SET_AXIS_STATE && length >= 1U)
         {

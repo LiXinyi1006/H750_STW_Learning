@@ -21,6 +21,36 @@
 #define STW_CMD_SET_TRAJ_VEL       0x11U
 #define STW_CMD_SET_TRAJ_ACCEL     0x12U
 
+/* 力矩前馈/力矩目标。0x0E只有4字节，这是手册里唯一
+ * 只有一个字段的Set系列命令（其余大都带一个第二字段）。
+ * 单位是**N·m**，float32；手册没说这个力矩算电机轴还是输出轴，
+ * 配置表里的gear_ratio是电机轴的，所以两者差8倍——
+ * 这一条没有验证过，用之前必须台架标定。
+ */
+#define STW_CMD_SET_INPUT_TORQUE   0x0EU
+
+/* 运行期限制：速度上限(rev/s) + 电流上限(A)。
+ * 力矩模式下速度上限**只有在驱动器侧把enable_torque_mode_vel_limit
+ * 配成1之后才生效**，那是个配置项，CAN下不去。
+ * 所以这里设的值在位置/速度模式下可靠，在力矩模式下不保证。
+ */
+#define STW_CMD_SET_LIMITS         0x0FU
+
+/* 控制模式取值（0x0B的第一个字段） */
+#define STW_CONTROL_MODE_TORQUE    1U
+#define STW_CONTROL_MODE_VELOCITY  2U
+#define STW_CONTROL_MODE_POSITION  3U
+
+/* 输入模式取值（0x0B的第二个字段） */
+#define STW_INPUT_MODE_PASSTHROUGH 1U  /* 直接输入 */
+#define STW_INPUT_MODE_TRAPEZOIDAL 5U  /* 位置+梯形轨迹 */
+
+/* 0x0C / 0x0D 里力矩前馈字段的换算：0x0C是int16、单位0.001N·m，
+ * 0x0D是float32、单位N·m。两个命令的单位不一样，不要混。
+ */
+#define STW_TORQUE_FF_MILLI_NM     1000.0f
+#define STW_TORQUE_FF_MAX_NM       32.767f  /* 手册给的量程上界 */
+#define STW_TORQUE_FF_MAX_MILLI_NM  32767   /* 同一上界，换算后的整数形式 */
 
 typedef struct
 {
@@ -60,6 +90,63 @@ HAL_StatusTypeDef Motor_SetPosition(
     FDCAN_HandleTypeDef *can,
     uint8_t node_id,
     float position_rev);
+
+/* ------------------------------------------------------------------
+ * 力矩相关
+ *
+ * 三条路，按风险从低到高：
+ *   1) 位置/速度命令上的**力矩前馈**（0x0C/0x0D的后4字节）——
+ *      驱动器自己的位置环还在管着关节，前馈只是"多推一把"，
+ *      最坏结果是位置被顶偏，不会持续出力。**先用这条量符号和量级。**
+ *   2) 纯力矩模式（0x0B控制模式=1 + 0x0E）—— 驱动器不再管位置。
+ *      参数错误、链路中断、STM32挂死都会变成"一直推"，
+ *      没有任何一层会自动收手。**手边必须有能按下去的东西。**
+ *   3) MIT模式（0x0B控制模式=3 + 输入模式=9）—— 未实现，那是把位置环
+ *      搬到STM32上的事，见交付说明25.6。
+ *
+ * 下面这些函数都只发一帧、不等待、不做状态判断；门控在管理层。
+ * ------------------------------------------------------------------ */
+
+/* 位置目标 + 力矩前馈。torque_nm为0时与Motor_SetPosition完全等价。
+ * 前馈给驱动器**叠加**在位置环输出之上，不是替代它。
+ */
+HAL_StatusTypeDef Motor_SetPositionWithTorqueFeedForward(
+    FDCAN_HandleTypeDef *can,
+    uint8_t node_id,
+    float position_rev,
+    float torque_nm);
+
+/* 速度目标 + 力矩前馈（0x0D的后4字节是float32，单位N·m）。 */
+HAL_StatusTypeDef Motor_SetVelocityWithTorqueFeedForward(
+    FDCAN_HandleTypeDef *can,
+    uint8_t node_id,
+    float velocity,
+    float torque_nm);
+
+/* 只切换控制模式，不碰目标值。control_mode/input_mode取值见上面的宏。
+ * 速度模式和位置模式两个老函数是它的特例。
+ */
+HAL_StatusTypeDef Motor_SetControllerMode(
+    FDCAN_HandleTypeDef *can,
+    uint8_t node_id,
+    uint32_t control_mode,
+    uint32_t input_mode);
+
+/* 纯力矩模式：control_mode=1 + input_mode=1 */
+HAL_StatusTypeDef Motor_SetTorqueMode(FDCAN_HandleTypeDef *can, uint8_t node_id);
+
+/* 直接给力矩目标，单位N·m。**调用前必须已经在力矩模式下**，
+ * 否则这帧改的是input_torque（位置/速度模式下的前馈字段），
+ * 会让关节突然多出一股力。
+ */
+HAL_StatusTypeDef Motor_SetTorque(FDCAN_HandleTypeDef *can, uint8_t node_id, float torque_nm);
+
+/* 运行期限制。力矩模式下速度上限是否生效取决于驱动器侧配置（见上面的宏）。 */
+HAL_StatusTypeDef Motor_SetLimits(
+    FDCAN_HandleTypeDef *can,
+    uint8_t node_id,
+    float vel_limit_rev_s,
+    float current_lim_a);
 
 STW_RxResult Motor_ParseFrame(Motor_t *motor, const BSP_CAN_Frame *frame, uint32_t now);
 

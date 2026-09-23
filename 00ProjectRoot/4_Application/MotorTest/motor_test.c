@@ -1,6 +1,7 @@
 #include "motor_test.h"
 #include "motor_manager.h"
 #include "bsp_uart.h" /* 串口字节由板级中断缓冲区提供 */
+#include "bsp_key.h"  /* 板载按键：急停的触发源。管理层不认识它 */
 #include "main.h" /* 应用决定LED提示，设备驱动不依赖板载LED */
 #include <math.h>
 #include <stdio.h>
@@ -77,6 +78,7 @@ static const char *TargetRejectText(MotorManager_Result result)
     switch (result)
     {
         case MOTOR_MGR_REJECTED_STOP_PENDING: return "STOP NOT CONFIRMED\r\n";
+        case MOTOR_MGR_REJECTED_ESTOP:        return "EMERGENCY STOP: SEND ESTOP CLEAR\r\n";
         case MOTOR_MGR_REJECTED_BUSY:         return "POSITION STARTING: WAIT READY\r\n";
         case MOTOR_MGR_REJECTED_NO_ZERO:      return "SET ZERO FIRST: X THEN Z\r\n";
         case MOTOR_MGR_REJECTED_NEEDS_P:      return "SEND P FIRST\r\n";
@@ -151,6 +153,13 @@ static void PrintStartPositionResult(uint8_t node_id,
         /* 失联时驱动器状态未知，位置模式不能启动 */
         case MOTOR_MGR_REJECTED_OFFLINE:
             Motor_Print(node_id, "OFFLINE: NO FRESH HEARTBEAT\r\n");
+            break;
+
+        /* 急停期间不只是"这次没受理"，是"在解除之前都不会受理"，
+         * 所以提示里直接给出下一步动作，而不是让人去猜该等还是该重发。
+         */
+        case MOTOR_MGR_REJECTED_ESTOP:
+            Motor_Print(node_id, "EMERGENCY STOP: SEND ESTOP CLEAR\r\n");
             break;
 
         case MOTOR_MGR_REJECTED_NOT_INIT:
@@ -238,6 +247,14 @@ static void PrintSetZeroResult(uint8_t node_id, MotorManager_Result result)
         case MOTOR_MGR_REJECTED_MOVING:
             Motor_Print(node_id, "WAIT MOTOR STOP\r\n");
             break;
+
+        /* 急停期间不许置零：那一刻的"当前位置"多半是应急处置的产物，
+         * 不该被记成工作零点。解除之后重新按Z是明确的动作。
+         */
+        case MOTOR_MGR_REJECTED_ESTOP:
+            Motor_Print(node_id, "EMERGENCY STOP: SEND ESTOP CLEAR\r\n");
+            break;
+
         default:
             Motor_Print(node_id, "ZERO REQUEST REJECTED\r\n");
             break;
@@ -299,6 +316,58 @@ static const char *AngleText(float angle_deg, char *buf, size_t len)
         snprintf(buf, len, "%.2f deg", (double)angle_deg);
     }
     return buf;
+}
+
+/* 力矩接口的拒绝原因。共用的那几条直接复用TargetRejectText，
+ * 只在这里补上力矩特有的那几条，避免两份文案慢慢对不上。
+ */
+static const char *TorqueRejectText(MotorManager_Result result)
+{
+    switch (result)
+    {
+        case MOTOR_MGR_REJECTED_PROBE_RANGE:
+            return "TORQUE/TIME/CURRENT OUT OF PROBE RANGE\r\n";
+        case MOTOR_MGR_REJECTED_NO_HOLD:
+            return "NO HOLD POINT: SEND P AGAIN\r\n";
+        case MOTOR_MGR_REJECTED_TX_BUSY:
+            return "TORQUE TX QUEUE FULL: RESEND\r\n";
+        case MOTOR_MGR_REJECTED_TX_ERROR:
+            return "TORQUE TX FAIL\r\n";
+        default:
+            return TargetRejectText(result);
+    }
+}
+
+/* 力矩撤下的原因。这是力矩实验主要要看的东西：
+ * "它自己到期了"和"它撞到限位被撤了"是两条完全不同的结论。
+ */
+static const char *TorqueEndText(uint8_t reason)
+{
+    switch ((MotorManager_TorqueEndReason)reason)
+    {
+        case MOTOR_MGR_TORQUE_END_EXPIRED:
+            return "EXPIRED";
+        case MOTOR_MGR_TORQUE_END_REQUESTED:
+            return "CLEARED BY HOST";
+        case MOTOR_MGR_TORQUE_END_STOPPED:
+            return "STOPPED";
+        case MOTOR_MGR_TORQUE_END_ANGLE_LIMIT:
+            return "ANGLE LIMIT";
+        case MOTOR_MGR_TORQUE_END_VEL_LIMIT:
+            return "SPEED LIMIT";
+        case MOTOR_MGR_TORQUE_END_FEEDBACK_LOST:
+            return "FEEDBACK LOST";
+        case MOTOR_MGR_TORQUE_END_OFFLINE:
+            return "NODE OFFLINE";
+        case MOTOR_MGR_TORQUE_END_AXIS_ERROR:
+            return "AXIS ERROR";
+        case MOTOR_MGR_TORQUE_END_LEFT_CLOSED_LOOP:
+            return "LEFT CLOSED LOOP";
+        case MOTOR_MGR_TORQUE_END_ABORTED:
+            return "ENTRY ABORTED: NEVER APPLIED";
+        default:
+            return "UNKNOWN";
+    }
 }
 
 static void OnManagerEvent(MotorManager_Event event,
@@ -433,6 +502,18 @@ static void OnManagerEvent(MotorManager_Event event,
             Motor_Print(id, text);
             break;
         }
+
+        /* 急停是全局事件，不带节点号（管理层送的是INVALID_NODE），
+         * 所以这里用UART_Print而不是Motor_Print——后者会打出一个"ID=255"的前缀，
+         * 读起来像是某台编号255的电机出事了。
+         *
+         * 措辞只说"已锁存、已登记停止"，不说"已停机"：真正停没停
+         * 由随后每台的IDLE_CONFIRMED回答，和另两道保护一个口径。
+         */
+        case MOTOR_MGR_EVENT_EMERGENCY_STOP:
+            UART_Print("EMERGENCY STOP LATCHED: STOP REQUESTED FOR ALL; "
+                       "SEND ESTOP CLEAR TO RESUME\r\n");
+            break;
 
         /* 到位跟踪。三条都只描述事实，措辞上都不写"已停机"——
          * 这三个事件不改变任何控制状态，电机该在哪儿还在哪儿。
@@ -579,6 +660,58 @@ static void OnManagerEvent(MotorManager_Event event,
             break;
         }
 
+        /* ---- 力矩探针 ----
+         *
+         * APPLIED和ENDED成对出现，两边都带上申请的那个力矩值：
+         * 探针的结论就是"给这个数、发生了什么"，两个数分开报
+         * 还得靠人去对，对错了就等于实验白做。
+         */
+        case MOTOR_MGR_EVENT_TORQUE_FF_APPLIED:
+        case MOTOR_MGR_EVENT_TORQUE_MODE_APPLIED:
+        {
+            char angle[24];
+            char text[160];
+            const char *what =
+                (event == MOTOR_MGR_EVENT_TORQUE_FF_APPLIED)
+                ? "TORQUE FF" : "TORQUE MODE";
+
+            AngleText(info->angle_deg, angle, sizeof(angle));
+            snprintf(text, sizeof(text),
+                     "%s APPLIED: %.3f N.m; ANGLE %s\r\n",
+                     what, (double)info->torque_nm, angle);
+            Motor_Print(id, text);
+            break;
+        }
+
+        case MOTOR_MGR_EVENT_TORQUE_FF_ENDED:
+        case MOTOR_MGR_EVENT_TORQUE_MODE_ENDED:
+        {
+            char angle[24];
+            char text[192];
+            const char *what =
+                (event == MOTOR_MGR_EVENT_TORQUE_FF_ENDED)
+                ? "TORQUE FF" : "TORQUE MODE";
+
+            AngleText(info->angle_deg, angle, sizeof(angle));
+            snprintf(text, sizeof(text),
+                     "%s ENDED: %.3f N.m AFTER %u ms (%s); ANGLE %s\r\n",
+                     what, (double)info->torque_nm,
+                     (unsigned int)info->torque_elapsed_ms,
+                     TorqueEndText(info->torque_end_reason), angle);
+            Motor_Print(id, text);
+
+            /* 撤下不等于停住：被负载推着的关节会继续动，
+             * 而且力矩探针跑完之后电机停在IDLE，位置保持已经没了。
+             * 这两件事都不在事件本身里，必须说出来。
+             */
+            if (info->torque_end_reason == MOTOR_MGR_TORQUE_END_EXPIRED ||
+                info->torque_end_reason == MOTOR_MGR_TORQUE_END_REQUESTED)
+            {
+                Motor_Print(id, "STOPPING; POSITION HOLD LOST: SEND P AGAIN\r\n");
+            }
+            break;
+        }
+
         default:
             break;
     }
@@ -599,6 +732,22 @@ static void HandleCommand(uint8_t node_id, uint8_t command)
     if (MotorManager_GetStatus(node_id, &status) != MOTOR_MGR_ACCEPTED)
     {
         UART_Print("NODE NOT CONFIGURED\r\n");
+        return;
+    }
+
+    /* 急停检查必须排在"停止未确认"之前。
+     *
+     * 急停期间那一条几乎总会命中（管理层已经给每台登记了停止），
+     * 于是操作者看到的是"等一会儿，或者重按X"——而真正该做的是解除急停。
+     * 这正是头文件里提醒过的"前置拦截会掩盖本层的真实返回码"，
+     * 所以这里不是多加一道检查，而是把更靠前的那个原因先说清楚。
+     *
+     * X不拦：停止本来就是急停要的结果。
+     */
+    if (command != 'X' && command != 'x' &&
+        MotorManager_IsEmergencyStopped() != 0U)
+    {
+        Motor_Print(node_id, "EMERGENCY STOP: SEND ESTOP CLEAR\r\n");
         return;
     }
 
@@ -719,6 +868,27 @@ static void PrintStatus(uint8_t node_id)
      * 挂在这里而不是挂到各个调用点：三个调用点各挂一次迟早会漏。
      */
     PrintArrivalStatus(node_id, &status);
+
+    /* 力矩只在真的有内容时多打一行。
+     *
+     * ARMING单独给一句话，不和两个ACTIVE合并：ARMING期间力矩**还没出力**，
+     * 把三档说成一个"有力矩"会让人以为关节已经在受力了，而这时候
+     * 关节恰恰是软的（正在走IDLE→切模式那一段）。
+     */
+    if (status.torque_phase == MOTOR_MGR_TORQUE_MODE_ARMING)
+    {
+        Motor_Print(node_id, "TORQUE ARMING: NOT APPLIED YET\r\n");
+    }
+    else if (status.torque_phase != MOTOR_MGR_TORQUE_NONE)
+    {
+        snprintf(text, sizeof(text),
+                 "TORQUE %s: %.3f N.m LEFT %lu ms\r\n",
+                 status.torque_phase == MOTOR_MGR_TORQUE_FF_ACTIVE
+                     ? "FF" : "MODE",
+                 (double)status.torque_nm,
+                 (unsigned long)status.torque_remaining_ms);
+        Motor_Print(node_id, text);
+    }
 }
 
 /* 只读总线诊断：报告每条总线的收帧情况和FDCAN协议状态。
@@ -1108,6 +1278,234 @@ static void HandleWatchdog(char *args)
     UART_Print(text);
 }
 
+/* 急停的状态查询与解除。
+ *
+ * 解除刻意做成串口命令、而不是"再按一下板载按键"：
+ * 同一个按键既锁存又解除，等于给误触留了个入口——手在按键上多停一下、
+ * 或者连按两下，急停就被解除了，而现场可能还没安全。
+ * 走串口意味着上位机在看着、有记录，也逼着人做一次明确的动作。
+ *
+ * 本函数不判断"现在解除安不安全"，那是操作者的责任；它只挡住一种
+ * 明显自相矛盾的情况：按键还按着就解除，下一轮又会被立刻重新锁存，
+ * 那样会让人以为解除成功了。
+ */
+static void HandleEstop(char *args)
+{
+    if (*args == '\0')
+    {
+        UART_Print(MotorManager_IsEmergencyStopped() != 0U
+                   ? "EMERGENCY STOP: LATCHED (ESTOP CLEAR TO RESUME)\r\n"
+                   : "EMERGENCY STOP: NOT LATCHED\r\n");
+        return;
+    }
+
+    if (strcmp(args, "CLEAR") != 0)
+    {
+        UART_Print("FORMAT: ESTOP [CLEAR]\r\n");
+        return;
+    }
+
+    /* 按键电平判断就是解除这一步需要的去抖：按住不放时读到的始终是按下，
+     * 松手之后才可能通过，不需要另设延时窗口。
+     */
+    if (BSP_Key_IsDown() != 0U)
+    {
+        UART_Print("ESTOP NOT CLEARED: KEY STILL PRESSED\r\n");
+        return;
+    }
+
+    MotorManager_ClearEmergencyStop();
+
+    /* 只报"锁存已解除"，不报"电机可以动了"：解除之后各台仍停在IDLE，
+     * 一切重新启动都要显式下命令。要确认它们真的停着，看STATUS ALL。
+     */
+    UART_Print("EMERGENCY STOP CLEARED; MOTORS STAY IDLE UNTIL RESTARTED\r\n");
+}
+
+/* ------------------------------------------------------------------
+ * 力矩探针
+ *
+ * 两条命令对应两条路线，措辞上刻意把风险差别摆出来：
+ *   FF <ID> <N.m> <ms>        位置保持中叠加力矩前馈（位置环兜着）
+ *   TQ <ID> <N.m> <ms> <A>    纯力矩模式（位置环不在了）
+ *   TCLEAR <ID>               撤下当前生效的那个
+ *
+ * 参数不用默认值。力矩和时长都是会造成后果的数，让操作者每次都写全，
+ * 比给一个"没写就是XX"的规则更安全——那个规则迟早会被忘掉。
+ * ------------------------------------------------------------------ */
+
+/* 取一个浮点参数，并把游标推到下一个参数。失败时打印提示并返回0。
+ * name只用于提示文字，让人知道是哪一个参数写错了。
+ */
+static uint8_t ParseFloatArg(char **cursor, const char *name, float *out)
+{
+    char *end;
+
+    while (isspace((unsigned char)**cursor)) (*cursor)++;
+    if (**cursor == '\0')
+    {
+        char text[64];
+        snprintf(text, sizeof(text), "FORMAT: MISSING %s\r\n", name);
+        UART_Print(text);
+        return 0U;
+    }
+
+    errno = 0;
+    float value = strtof(*cursor, &end);
+    if (end == *cursor || errno != 0 || !isfinite(value) ||
+        (*end != '\0' && !isspace((unsigned char)*end)))
+    {
+        char text[64];
+        snprintf(text, sizeof(text), "FORMAT: BAD %s\r\n", name);
+        UART_Print(text);
+        return 0U;
+    }
+
+    while (isspace((unsigned char)*end)) end++;
+    *cursor = end;
+    *out = value;
+    return 1U;
+}
+
+/* 取一个毫秒参数，只接受非负整数 */
+static uint8_t ParseMsArg(char **cursor, uint32_t *out)
+{
+    char *end;
+
+    while (isspace((unsigned char)**cursor)) (*cursor)++;
+    if (**cursor == '\0')
+    {
+        UART_Print("FORMAT: MISSING MS\r\n");
+        return 0U;
+    }
+
+    errno = 0;
+    long value = strtol(*cursor, &end, 10);
+    if (end == *cursor || errno != 0 || value < 0 ||
+        (*end != '\0' && !isspace((unsigned char)*end)))
+    {
+        UART_Print("FORMAT: BAD MS\r\n");
+        return 0U;
+    }
+
+    while (isspace((unsigned char)*end)) end++;
+    *cursor = end;
+    *out = (uint32_t)value;
+    return 1U;
+}
+
+/* 受理之后统一打印一行"要盯什么"。
+ * 探测期间真正值得看的是三件事：角度有没有变（说明力矩起作用了）、
+ * 变的方向、以及撤下之后回不回到原处。所以直接把这几条提示出来，
+ * 而不是留给操作者自己猜该记哪些数。
+ */
+static void PrintTorqueAccepted(uint8_t node_id, const char *what,
+                                float torque_nm, uint32_t duration_ms)
+{
+    char text[128];
+    snprintf(text, sizeof(text),
+             "%s ACCEPTED: %.3f N.m FOR %lu ms; WATCH ANGLE\r\n",
+             what, (double)torque_nm, (unsigned long)duration_ms);
+    Motor_Print(node_id, text);
+}
+
+/* FF/TQ/TCLEAR的共用部分：解析ID，再按命令分发 */
+static void HandleTorque(const char *name, char *args)
+{
+    uint8_t node_id;
+
+    if (ParseNodeId(&args, &node_id) == 0U) return;
+
+    if (strcmp(name, "TCLEAR") == 0)
+    {
+        if (*args != '\0')
+        {
+            UART_Print("FORMAT: TCLEAR <ID>\r\n");
+            return;
+        }
+
+        MotorManager_Result result = MotorManager_ClearTorque(node_id);
+
+        if (result == MOTOR_MGR_ACCEPTED)
+        {
+            /* 只报"已经撤下"，不报"电机不动了"：撤下和停住是两件事，
+             * 后者要看IDLE CONFIRMED或STATUS。
+             */
+            Motor_Print(node_id,
+                        "TORQUE CLEARED; WAIT FOR IDLE CONFIRMED\r\n");
+        }
+        else
+        {
+            Motor_Print(node_id, TorqueRejectText(result));
+        }
+        return;
+    }
+
+    float torque_nm;
+    uint32_t duration_ms;
+
+    if (ParseFloatArg(&args, "N.m", &torque_nm) == 0U) return;
+    if (ParseMsArg(&args, &duration_ms) == 0U) return;
+
+    MotorManager_Result result;
+
+    if (strcmp(name, "FF") == 0)
+    {
+        if (*args != '\0')
+        {
+            UART_Print("FORMAT: FF <ID> <N.m> <MS>\r\n");
+            return;
+        }
+
+        result = MotorManager_ProbeTorqueFeedForward(
+            node_id, torque_nm, duration_ms);
+
+        if (result == MOTOR_MGR_ACCEPTED_SENT)
+        {
+            PrintTorqueAccepted(node_id, "TORQUE FF", torque_nm, duration_ms);
+        }
+        else
+        {
+            Motor_Print(node_id, TorqueRejectText(result));
+        }
+        return;
+    }
+
+    /* TQ还需要一个电流上限。它不是可选项，所以在格式提示里也带上 */
+    float current_lim_a;
+
+    if (ParseFloatArg(&args, "A", &current_lim_a) == 0U) return;
+    if (*args != '\0')
+    {
+        UART_Print("FORMAT: TQ <ID> <N.m> <MS> <A>\r\n");
+        return;
+    }
+
+    /* 这一条是真的会给关节一个恒定力。受理之前把话说清楚，
+     * 受理之后由事件回调报进度——受理只是第一步，力矩要等到
+     * TORQUE MODE APPLIED才算真的出去。
+     */
+    UART_Print("WARNING: PURE TORQUE MODE; NO POSITION LOOP; "
+               "HAND ON THE POWER SWITCH\r\n");
+
+    result = MotorManager_StartTorqueMode(
+        node_id, torque_nm, duration_ms, current_lim_a);
+
+    if (result == MOTOR_MGR_ACCEPTED)
+    {
+        char text[96];
+        snprintf(text, sizeof(text),
+                 "TORQUE MODE ARMING: %.3f N.m, LIMIT %.2f A, %lu ms\r\n",
+                 (double)torque_nm, (double)current_lim_a,
+                 (unsigned long)duration_ms);
+        Motor_Print(node_id, text);
+    }
+    else
+    {
+        Motor_Print(node_id, TorqueRejectText(result));
+    }
+}
+
 /* ------------------------------------------------------------------
  * 整行命令
  * ------------------------------------------------------------------ */
@@ -1116,6 +1514,7 @@ static void HandleWatchdog(char *args)
  * STATUS 1 / STATUS ALL用于查询，不会使电机运动。
  * BURST <ID> <COUNT>是发送队列诊断，绕过所有状态检查连续发帧，
  * 队列满就重试，直到COUNT帧全部入队。
+ * FF/TQ/TCLEAR是力矩探针，走HandleTorque（管理模块那侧的门控一样不少）。
  */
 static void HandleLine(char *line)
 {
@@ -1174,10 +1573,26 @@ static void HandleLine(char *line)
         HandleWatchdog(args);
         return;
     }
+    /* 急停：不带参数查状态，ESTOP CLEAR解除。
+     * 注意这里只处理"解除"——锁存由板载按键触发，串口锁不上。
+     * 上位机要停就发STOP ALL，那是另一件事（只停不锁，可以立刻再启动）。
+     */
+    if (strcmp(line, "ESTOP") == 0)
+    {
+        HandleEstop(args);
+        return;
+    }
     /* 发送队列诊断：会往总线发帧，但只是清错误帧，不改变电机状态 */
     if (strcmp(line, "BURST") == 0)
     {
         HandleBurst(args);
+        return;
+    }
+    /* 力矩探针：三条命令共用一套参数解析，见上面的说明 */
+    if (strcmp(line, "FF") == 0 || strcmp(line, "TQ") == 0 ||
+        strcmp(line, "TCLEAR") == 0)
+    {
+        HandleTorque(line, args);
         return;
     }
     /* 此时line是命令名，args是后面的参数文字 */
@@ -1383,8 +1798,14 @@ HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can1,
     UART_Print("STOP ALL = REQUEST IDLE FOR ALL CONFIGURED MOTORS\r\n");
     UART_Print("GROUP EXAMPLE: GROUP 8:5 1:-5\r\n");
     UART_Print("CAN = BUS DIAGNOSTICS (READ ONLY)\r\n");
+    UART_Print("BOARD KEY = EMERGENCY STOP: LATCHES, STOPS ALL; "
+               "ESTOP CLEAR TO RESUME\r\n");
     UART_Print("BURST <ID> <COUNT> = TX QUEUE TEST (1..64, NO STATE CHECKS)\r\n");
     UART_Print("WD <MS> = HOST LINK WATCHDOG (0=OFF, JETSON USE 500)\r\n");
+    UART_Print("TORQUE PROBE (NEEDS P HOLD FIRST):\r\n");
+    UART_Print("  FF <ID> <N.m> <MS> = TORQUE FEED-FORWARD, POSITION LOOP STILL HOLDS\r\n");
+    UART_Print("  TQ <ID> <N.m> <MS> <A> = PURE TORQUE MODE, NO POSITION LOOP\r\n");
+    UART_Print("  TCLEAR <ID> = REVOKE NOW; HOLD IS LOST, SEND P AGAIN\r\n");
     UART_Print("SPEED MODE NEEDS A ZERO FIRST: Z <ID>, THEN S/R <ID>\r\n");
     UART_Print("POS REPORTS REACHED / NOT REACHED / LEFT TARGET; "
                "SEE STATUS <ID>\r\n");
@@ -1397,6 +1818,18 @@ void MotorTest_Process(void)
 {
     /* 管理模块和串口都就绪之后才允许运行 */
     if (test_uart == NULL) return;
+
+    /* 急停排在一切之前：按键是在中断里置的标志，这里第一时间把它变成
+     * 管理层的锁存，同一个主循环周期里下面的启动流程就已经会被挡住了。
+     * 放在MotorManager_Process之后的话，这一轮启动状态机还能往前走一步。
+     *
+     * 只上报"按下了"，不在这里判断该不该停——那是管理层的事。
+     * 重复按不会重复锁存：RequestEmergencyStop只在锁存边沿报一次事件。
+     */
+    if (BSP_Key_TakePress() != 0U)
+    {
+        MotorManager_RequestEmergencyStop();
+    }
 
     /* 把上一轮没发完的内容推出去，并补发TX溢出提示。
      * 发送本身在中断里进行，这里只是防止没人接力时队列停住。

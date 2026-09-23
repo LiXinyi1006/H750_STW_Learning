@@ -99,6 +99,52 @@ _Static_assert(MOTOR_CONFIG_BUS_COUNT == MOTOR_MANAGER_BUS_COUNT,
 _Static_assert(MOTOR_CONFIG_MAX_NODES == MOTOR_MANAGER_MAX_NODES,
                "配置表容量与对外公开的容量上限必须一致");
 
+/* ------------------------------------------------------------------
+ * 力矩探针的参数，见头文件里那三个函数的说明。
+ *
+ * 这几条是**这一层唯一的"安全数字"**，改它们等于改力矩能出多大力、
+ * 能持续多久。改动前先读交付说明第25节：力矩模式失控是"一直推"，
+ * 不是"走到别的位置"。
+ * ------------------------------------------------------------------ */
+
+/* 探针的力矩上界。头文件里那份是给调用方看的接口契约，这份是真正判定的，
+ * 两处必须一致——不一致时以本文件为准，那边只影响应用层的提示文字。
+ */
+#define TORQUE_PROBE_MAX_NM       MOTOR_MANAGER_TORQUE_MAX_NM
+#define TORQUE_PROBE_MIN_MS       MOTOR_MANAGER_TORQUE_MIN_MS
+#define TORQUE_PROBE_MAX_MS       MOTOR_MANAGER_TORQUE_MAX_MS
+#define TORQUE_PROBE_MIN_A        MOTOR_MANAGER_TORQUE_MIN_A
+#define TORQUE_PROBE_MAX_A        MOTOR_MANAGER_TORQUE_MAX_A
+
+/* 探针的力矩下界。
+ *
+ * 不是为了安全，是为了**让实验有信号**：0x0C里的力矩前馈是int16、
+ * 单位0.001N·m，比0.5mN·m还小的值换算完就是0，发出去的和没发一样，
+ * 操作者会以为是"这个力矩不起作用"。宁可直接拒掉，也别给它一个
+ * 看起来成功、实际一帧等效于零的结果。
+ */
+#define TORQUE_PROBE_MIN_NM       0.01f
+
+/* 力矩模式进入序列的总超时。和启动流程同一个路子：单步20ms重试不设上限，
+ * 兜底的是这个从受理起算的总时长。
+ *
+ * 序列里有两步要等驱动器的新心跳（IDLE、CLOSED_LOOP各一次），
+ * 默认心跳周期100ms，所以正常走完是300~400ms。3秒是它的近十倍，
+ * 只有驱动器不理人时才会撞上。
+ */
+#define TORQUE_ARM_TOTAL_MS       3000U
+
+/* 转速越限的判定窗口，单位毫秒。
+ *
+ * 不能只看单次采样：这一层拿到的转速是驱动器1kHz上报的，
+ * 过零、换向、被撞一下都会瞬时跳。持续这么久的超速才叫"失控"。
+ * 阈值本身取该电机配置的max_velocity_rev_s，不另设常量。
+ */
+#define TORQUE_VEL_TRIP_MS        100U
+
+/* 力矩流程里步骤之间的节拍，与启动流程一致 */
+#define TORQUE_STEP_MS            20U
+
 /* 这是STM32的软件任务步骤，不是电机心跳中的axis_state。
  * 每次主循环只执行当前到期的一步，然后立即返回。
  */
@@ -138,6 +184,33 @@ typedef enum
     MOTOR_STOP_CONFIRM,    /* 等待新的IDLE心跳 */
     MOTOR_STOP_FAILED      /* 未确认成功，禁止重新启动 */
 } MotorStopStep;
+
+/* 进入纯力矩模式的步骤。
+ *
+ * 顺序是刻意排的，不能换：
+ *   1. 限流最先 —— 在**任何**能出力的动作之前，先把电流上限压到我们
+ *      申请的那个数。放到后面就等于留了一段没有限流的窗口，
+ *      而这正是整个进入序列里唯一一条"参数填错也还挡得住"的网。
+ *   2. 先回IDLE —— 不在闭环里切控制模式。驱动器在闭环中改control_mode
+ *      会立刻换控制器，位置环被撤走的那一瞬间关节是自由落体，
+ *      而从IDLE重新进闭环是"从静止开始"，行为确定。
+ *   3. 切模式之后**显式给一帧0力矩** —— 不能用驱动器里残留的input_torque，
+ *      那可能是上一次实验留下的任意值。这一帧在进闭环之前发。
+ *   4. 进闭环，等心跳确认，**确认之后才给目标力矩**。
+ *      进闭环那一刻力矩是0，关节是软的；力矩是在它已经受控之后才加上去的。
+ */
+typedef enum
+{
+    TORQUE_ARM_NONE = 0,          /* 没有进入任务 */
+    TORQUE_ARM_LIMITS,            /* 0x0F 压速度/电流上限 */
+    TORQUE_ARM_IDLE,              /* 0x07 回IDLE */
+    TORQUE_ARM_WAIT_IDLE,         /* 等新心跳确认真的到了IDLE */
+    TORQUE_ARM_MODE,              /* 0x0B control=1 input=1 */
+    TORQUE_ARM_ZERO_TORQUE,       /* 0x0E 显式给0 */
+    TORQUE_ARM_CLOSED_LOOP,       /* 0x07 进闭环 */
+    TORQUE_ARM_WAIT_CLOSED_LOOP,  /* 等新心跳确认闭环 */
+    TORQUE_ARM_APPLY              /* 0x0E 给目标力矩 */
+} TorqueArmStep;
 
 typedef struct
 {
@@ -222,6 +295,41 @@ typedef struct
     uint8_t  health_online;
     uint8_t  health_feedback;
     uint32_t health_axis_error;
+
+    /* ---- 力矩 ----
+     *
+     * 前馈和力矩模式共用这一份状态，因为它们互斥：前馈要求位置模式
+     * 保持中，力矩模式要求已经切出位置模式。分成两份的话，
+     * "现在到底哪个在出力"就变成一个要推断的问题，而这一层不该有
+     * 需要推断的状态。
+     *
+     * torque_nm是**我们申请的数**。驱动器实际出多大力要看电源电流或
+     * 0x014 Get_Iq，两者差一个torque_constant和一个减速比，都还没标定。
+     */
+    MotorManager_TorquePhase torque_phase;
+    TorqueArmStep torque_arm_step;
+    uint32_t torque_step_tick;      /* 进入序列的步骤门控 */
+    uint32_t torque_begin_tick;     /* 进入序列的总超时起点 */
+    uint32_t torque_expire_tick;    /* 到期时刻，只在FF_ACTIVE/MODE_ACTIVE有效 */
+    uint32_t torque_veltrip_tick;   /* 转速首次越限的时刻，0=当前没越限 */
+    uint32_t torque_applied_tick;   /* 力矩真正开始出力的时刻，用于报生效时长 */
+    uint32_t torque_heartbeat_tick; /* 请求闭环前的心跳时间，用于区分旧反馈 */
+    uint32_t torque_duration_ms;    /* 申请的持续时长，给力矩那一刻才算出到期时刻 */
+    float    torque_nm;             /* 申请值；ARMING期间是"待施加"，ACTIVE期间是"已施加" */
+    float    torque_arm_current_lim_a; /* 进入时压下去的电流上限，退出后不再恢复 */
+
+    /* 最后一次**确实入队成功**的0x0C位置值，单位：电机轴转数。
+     *
+     * 力矩前馈是搭在0x0C上的，撤下时必须重发一帧"同一个位置、力矩为0"，
+     * 所以必须知道"当前的目标是哪儿"。用最新的反馈位置不行——
+     * 前馈把关节顶偏之后，重新发一帧"现在的位置"就等于把偏移追认成新目标，
+     * 关节会停在被顶偏的地方。用start_hold_rev也不行——那是按P那一刻的值，
+     * 之后下发过POS的话它已经过时了，重发会把关节拉回P的位置。
+     *
+     * 所以单独记一个。语义和speed_*_rev_s完全一致：只记真的上过总线的值。
+     */
+    float    last_target_rev;
+    uint8_t  last_target_valid;
 } MotorSlot;
 
 /* 按容量上限定长，实际使用前node_count个槽位；未用到的槽位configured为0 */
@@ -264,6 +372,18 @@ static void *event_user;
  */
 static uint32_t host_timeout_ms;
 static uint32_t host_alive_tick;
+
+/* 急停锁存。1表示操作者已经要求急停、而且还没有解除。
+ *
+ * **锁存是这道保护的全部要点**：按键只在一瞬间闭合，而急停要一直有效，
+ * 直到有人明确地说"现场安全了"。做成电平（"按键现在按着吗"）的话，
+ * 松手就等于解除，那正好把最需要保护的时刻放开了。
+ *
+ * 它**不随Init清零**——只在MotorManager_InitWithConfig里清，
+ * 而那个函数每次上电只跑一次。理由和"两道保护要人工重启"是同一条：
+ * 一次上电周期内发生的急停，不该被任何软件动作悄悄擦掉。
+ */
+static uint8_t estop_latched;
 
 /* GROUP的待发队列。同一时刻最多一组：两组交错发送会让"哪台属于哪一组"
  * 失去意义，先来的那组还在发时后到的直接返回GROUP_BUSY。
@@ -464,6 +584,13 @@ HAL_StatusTypeDef MotorManager_InitWithConfig(const MotorConfig *configs,
      * 继续发出去就是发到一台已经不在这张表里的电机上。
      */
     memset(&group_send, 0, sizeof(group_send));
+
+    /* 急停锁存在这里清（而不是留在上电初值）：
+     * 重新初始化意味着整套节点表、零点、启停流程都从头来过，
+     * 一次上电周期内不该出现"Init过了但急停还锁着、界面却不显示"的半截状态。
+     * 正常运行期间不会走到这里——Init只在开机时调一次。
+     */
+    estop_latched = 0U;
 
     /* 整表校验必须排在启动CAN和绑定电机之前，也排在任何"用bus_index索引
      * 句柄数组"的代码之前：非法下标活到这里就会把别的内存当CAN句柄用。
@@ -806,6 +933,18 @@ static void ProcessPositionStart(MotorSlot *slot)
             status = Motor_SetPosition(
                 slot->can, slot->motor.node_id,
                 slot->start_hold_rev);
+
+            /* 这一帧就是位置保持点，之后力矩前馈要搭在它上面。
+             * 只在真的入队之后才记：队列满时这一步会原地重试，
+             * 现在记下来的话，GetStatus会报出一个从没上过总线的保持点，
+             * 前馈也会照着那个不存在的点去构造帧。
+             */
+            if (status == HAL_OK)
+            {
+                slot->last_target_rev = slot->start_hold_rev;
+                slot->last_target_valid = 1U;
+            }
+
             next_step = POS_START_CLOSED_LOOP;
             break;
 
@@ -1020,6 +1159,436 @@ static void ProcessSpeedStart(MotorSlot *slot)
     }
 }
 
+/* ------------------------------------------------------------------
+ * 力矩
+ *
+ * 两条路线共用这一份状态（见MotorSlot里那段注释），都只做三件事：
+ * 受理时检查、生效时盯着、该收手时收手。
+ *
+ * **进入分步、退出同步**，两边的时间尺度不一样：
+ * 进入要发五帧、其中两处必须等驱动器回新心跳，中间不能阻塞主循环；
+ * 退出只发一帧，而且越快越好——多一个中间状态就多一段
+ * "以为已经撤了、其实还在出力"的窗口。
+ * ------------------------------------------------------------------ */
+
+/* 力矩是不是真的在驱动器那里出力了。
+ * ARMING不算：进入序列还没走到给力矩那一步，驱动器那边是断力的。
+ */
+static uint8_t TorqueIsApplied(const MotorSlot *slot)
+{
+    return (slot->torque_phase == MOTOR_MGR_TORQUE_FF_ACTIVE ||
+            slot->torque_phase == MOTOR_MGR_TORQUE_MODE_ACTIVE) ? 1U : 0U;
+}
+
+static uint8_t TorqueIsBusy(const MotorSlot *slot)
+{
+    return (slot->torque_phase != MOTOR_MGR_TORQUE_NONE) ? 1U : 0U;
+}
+
+/* 力矩实际生效了多久，毫秒。从来没生效过（进入序列中途放弃）返回0。
+ * 截到uint16：上限10秒的探针下这个字段够用，报出去的事件结构体能省两个字节。
+ */
+static uint16_t TorqueAppliedMs(const MotorSlot *slot)
+{
+    if (slot->torque_applied_tick == 0U) return 0U;
+
+    uint32_t elapsed = HAL_GetTick() - slot->torque_applied_tick;
+    return (elapsed > 0xFFFFU) ? 0xFFFFU : (uint16_t)elapsed;
+}
+
+/* 把力矩从本模块和驱动器手里一起撤下来，并上报。
+ *
+ * 撤下那一帧是**尽力而为**的：发不出去不重试、不报错、也不拦着状态前进。
+ * 理由三条，都不用另设一个"正在撤"的状态：
+ *   1) 紧接着调用方一律会登记停止，停止流程发的是IDLE，IDLE本身就断力；
+ *   2) 真发不出去时，停止流程会如实报STOP_UNCONFIRMED，那比这里
+ *      再编一个"撤力矩失败"更准，而且是操作者已经认识的那个信号；
+ *   3) 每一条重新启动的路径都会重发位置/速度帧，那些帧里的前馈字段是0。
+ * 多一个中间状态，就多一个和停止流程抢"谁说了算"的东西。
+ *
+ * 前馈撤下时重发的是**当初那个位置目标**（last_target_rev），不是当前位置。
+ * 用当前位置等于把前馈顶出来的偏移追认成新目标，关节会停在被顶偏的地方；
+ * 重发原目标才会看到"撤销前馈后它自己走回去"，那正是要量的东西。
+ */
+static void EndTorque(MotorSlot *slot, MotorManager_TorqueEndReason reason)
+{
+    MotorManager_TorquePhase phase = slot->torque_phase;
+
+    if (phase == MOTOR_MGR_TORQUE_NONE) return;
+
+    /* 先发帧再清状态：清完就不知道该发哪一帧了 */
+    if (phase == MOTOR_MGR_TORQUE_FF_ACTIVE)
+    {
+        if (slot->last_target_valid != 0U)
+        {
+            (void)Motor_SetPositionWithTorqueFeedForward(
+                slot->can, slot->motor.node_id, slot->last_target_rev, 0.0f);
+        }
+    }
+    else if (phase == MOTOR_MGR_TORQUE_MODE_ACTIVE)
+    {
+        (void)Motor_SetTorque(slot->can, slot->motor.node_id, 0.0f);
+    }
+    /* ARMING阶段从来没给过力矩，没有帧要发 */
+
+    /* 带上撤下那一刻的角度：探针的结论就落在"给力前"和"撤下时"
+     * 这两个角度之间，分开报还得靠人去对。仍可能是NAN（没收到过反馈），
+     * 原样传出去由应用层显示成n/a，理由同TripProtectionStop。
+     */
+    MotorManager_EventInfo info = {0};
+    info.angle_deg = OutputAngleDeg(slot);
+    info.torque_nm = slot->torque_nm;
+    info.torque_elapsed_ms = TorqueAppliedMs(slot);
+    info.torque_end_reason = (uint8_t)reason;
+
+    uint8_t was_mode = (phase == MOTOR_MGR_TORQUE_MODE_ARMING ||
+                        phase == MOTOR_MGR_TORQUE_MODE_ACTIVE) ? 1U : 0U;
+
+    slot->torque_phase = MOTOR_MGR_TORQUE_NONE;
+    slot->torque_arm_step = TORQUE_ARM_NONE;
+    slot->torque_expire_tick = 0U;
+    slot->torque_veltrip_tick = 0U;
+    slot->torque_applied_tick = 0U;
+    slot->torque_nm = 0.0f;
+    slot->torque_duration_ms = 0U;
+
+    EmitEvent(was_mode ? MOTOR_MGR_EVENT_TORQUE_MODE_ENDED
+                       : MOTOR_MGR_EVENT_TORQUE_FF_ENDED,
+              slot->motor.node_id, &info);
+}
+
+/* 撤下力矩，然后确保这台会停下来。
+ *
+ * 撤下和停住是两件事：撤下只是把力置零，被负载推着的关节照样会动。
+ * 所以除非停止流程本来就在跑，撤下之后一律登记一次停止。
+ * 这也意味着**力矩探针跑完之后电机停在IDLE**，要回位置保持得重新按P——
+ * 这件事头文件里写明了，应用层不能假设它还记得原来的位置目标。
+ */
+static void EndTorqueAndStop(MotorSlot *slot, MotorManager_TorqueEndReason reason)
+{
+    EndTorque(slot, reason);
+
+    if (slot->stop_step == MOTOR_STOP_NONE ||
+        slot->stop_step == MOTOR_STOP_FAILED)
+    {
+        AbortStartToIdle(slot);
+    }
+}
+
+/* 力矩生效期间，关节只要越过配置的角度限位就撤力。
+ *
+ * **不限方向**，这一点和速度模式的越限保护正好相反：那边判的是
+ * "越过限位、而且命令还在往外推"，必须分清里外。
+ * 这里分不了——从力矩符号到关节方向的换算链要经过direction、减速比，
+ * 还要先回答"这个力矩算电机轴还是输出轴"（交付说明25.3里三条未知之一）。
+ * 任何依赖那个符号的判断都可能是反的，而反了的判断会把"正在往回拉"
+ * 误读成"还在往外推"，恰好放过真正要拦的那一次。
+ *
+ * 代价是：力矩把关节顶到限位外、又正好在往回走时会被误撤。
+ * 这是探针，误撤的代价是重做一次实验；反过来的代价是一直推。
+ */
+static uint8_t TorqueOutOfAngleLimit(const MotorSlot *slot)
+{
+    float angle = OutputAngleDeg(slot);
+
+    if (!isfinite(angle)) return 0U;
+
+    return (angle > slot->cfg->max_angle_deg ||
+            angle < slot->cfg->min_angle_deg) ? 1U : 0U;
+}
+
+/* 转速越限：连续TORQUE_VEL_TRIP_MS都超过该电机配置的速度上限才算。
+ *
+ * 不能只看单次采样：反馈是驱动器按1kHz上报的，过零、换向、
+ * 被负载撞一下都会瞬时跳，单次就判会天天误触发。
+ *
+ * 这道判定是用来补驱动器侧那道**可能根本没开**的vel_limit：
+ * enable_torque_mode_vel_limit不为1时，力矩模式下vel_limit形同虚设，
+ * 而那是个驱动器配置项，CAN下不去（交付说明25.2）。
+ * 没有这道判定，力矩模式下唯一还能挡住"越转越快"的就只剩角度限位，
+ * 而角度限位在关节转到限位之前一直不响。
+ *
+ * 阈值不另设常量，就用配置表里那个速度上限：位置模式下驱动器自己走
+ * 梯形轨迹、巡线速度只有0.5转/秒，正常绝不该碰到3.0。
+ */
+static uint8_t TorqueOverSpeed(MotorSlot *slot, uint32_t now)
+{
+    if (!isfinite(slot->motor.velocity_rev_s) ||
+        fabsf(slot->motor.velocity_rev_s) <= slot->cfg->max_velocity_rev_s)
+    {
+        slot->torque_veltrip_tick = 0U;
+        return 0U;
+    }
+
+    if (slot->torque_veltrip_tick == 0U)
+    {
+        slot->torque_veltrip_tick = now;
+        return 0U;
+    }
+
+    return ((uint32_t)(now - slot->torque_veltrip_tick) >= TORQUE_VEL_TRIP_MS)
+               ? 1U : 0U;
+}
+
+/* 力矩的每轮维护：保护判定 + 到期收手。
+ *
+ * 放在停止流程**之前**跑：撤力矩那一帧和停止流程第一帧IDLE在同一轮里
+ * 前后脚发出去，不会互相抢发送队列。
+ * 也放在启动流程之前：力矩是这一层唯一一个"没人管它就会一直出力"的状态，
+ * 它的判定不该排在别的流程后面。
+ */
+static void ProcessTorqueService(MotorSlot *slot)
+{
+    MotorManager_TorqueEndReason reason = MOTOR_MGR_TORQUE_END_EXPIRED;
+    uint32_t now;
+    uint8_t ended;
+
+    if (slot->torque_phase == MOTOR_MGR_TORQUE_NONE) return;
+
+    now = HAL_GetTick();
+
+    /* ---- 第一组：任何阶段都成立 ----
+     * 这几条判的是"这个关节现在根本不该有力矩"，和进入序列走到哪一步无关。
+     */
+
+    if (estop_latched != 0U)
+    {
+        EndTorqueAndStop(slot, MOTOR_MGR_TORQUE_END_STOPPED);
+        return;
+    }
+
+    if (slot->stop_step != MOTOR_STOP_NONE &&
+        slot->stop_step != MOTOR_STOP_FAILED)
+    {
+        /* 停止流程已经在跑了（X / STOP ALL / 刚才那次保护登记的）。
+         * 它发的是IDLE，电机马上断力，这里只要把力矩状态收干净，
+         * EndTorqueAndStop里的登记会被RequestStop按ACCEPTED_ALREADY吸收。
+         */
+        EndTorque(slot, MOTOR_MGR_TORQUE_END_STOPPED);
+        return;
+    }
+
+    if (!MotorOnline(&slot->motor, now))
+    {
+        EndTorqueAndStop(slot, MOTOR_MGR_TORQUE_END_OFFLINE);
+        return;
+    }
+
+    if (slot->motor.axis_error != 0U)
+    {
+        EndTorqueAndStop(slot, MOTOR_MGR_TORQUE_END_AXIS_ERROR);
+        return;
+    }
+
+    /* ---- 第二组：只在进入序列期间成立 ----
+     *
+     * 反馈这两条在这里也要判：序列中途丢反馈，后面"给上力矩"那一步
+     * 就没有任何东西能判断关节在哪、转多快——角度和转速两道保护同时失明。
+     * 这时候本来就不该把力加上去。
+     *
+     * 不放进下面那一组是因为理由要如实报出来：序列中途丢反馈要报
+     * FEEDBACK_LOST（"因为看不见才没给上力"），报成ABORTED
+     * 会让人以为是自己参数写错了。
+     */
+    if (slot->torque_phase == MOTOR_MGR_TORQUE_MODE_ARMING)
+    {
+        if (!FeedbackFresh(&slot->motor, now))
+        {
+            EndTorqueAndStop(slot, MOTOR_MGR_TORQUE_END_FEEDBACK_LOST);
+            return;
+        }
+
+        if ((uint32_t)(now - slot->torque_begin_tick) >= TORQUE_ARM_TOTAL_MS)
+        {
+            EndTorqueAndStop(slot, MOTOR_MGR_TORQUE_END_ABORTED);
+        }
+        return;
+    }
+
+    /* ---- 第三组：只在力矩真的出力之后才有意义 ----
+     * 进入序列中途驱动器本来就该是IDLE，拿"不在闭环"去判它，
+     * 序列第一步就会被自己撤掉。
+     */
+
+    if (slot->motor.axis_state != STW_STATE_CLOSED_LOOP)
+    {
+        /* 驱动器自己退出了闭环。前馈路线下这不代表张力矩了——
+         * 位置环不在了，前馈就是纯力矩，正是要收手的时刻。
+         */
+        EndTorqueAndStop(slot, MOTOR_MGR_TORQUE_END_LEFT_CLOSED_LOOP);
+        return;
+    }
+
+    if (!FeedbackFresh(&slot->motor, now))
+    {
+        EndTorqueAndStop(slot, MOTOR_MGR_TORQUE_END_FEEDBACK_LOST);
+        return;
+    }
+
+    if (TorqueOutOfAngleLimit(slot) != 0U)
+    {
+        EndTorqueAndStop(slot, MOTOR_MGR_TORQUE_END_ANGLE_LIMIT);
+        return;
+    }
+
+    if (TorqueOverSpeed(slot, now) != 0U)
+    {
+        EndTorqueAndStop(slot, MOTOR_MGR_TORQUE_END_VEL_LIMIT);
+        return;
+    }
+
+    /* 到期判定用带符号的差：torque_expire_tick是now+duration算出来的，
+     * 用无符号比较会在计数器回绕后把"早就该到期"读成"还早得很"。
+     */
+    ended = ((int32_t)(now - slot->torque_expire_tick) >= 0) ? 1U : 0U;
+    if (ended != 0U)
+    {
+        EndTorqueAndStop(slot, reason);
+    }
+}
+
+/* 纯力矩模式的进入序列，每次最多推进一步。
+ *
+ * 步骤顺序的理由见头文件TorqueArmStep那段，这里只说两条时序上的：
+ *   - 两步发送之后各跟一个"等新心跳"的步骤，判据是heartbeat_tick变了
+ *     而且状态是期望的那个。不等新心跳的话，读到的是上一状态的旧反馈，
+ *     会以为"IDLE还没生效"而反复重发，或者更糟——以为已经IDLE了。
+ *   - 每步之间的节拍和启动流程一样是20ms，HAL_BUSY时原地重试不设上限，
+ *     兜底的是TORQUE_ARM_TOTAL_MS。队列满不是错误，是"等下一轮"。
+ *
+ * 序列中途放弃时力矩**从来没生效过**，所以EndTorque里没有帧要发，
+ * 报出来的torque_elapsed_ms是0——调用方据此就能区分"给过力又撤了"
+ * 和"压根没给上"。
+ */
+static void ProcessTorqueArm(MotorSlot *slot)
+{
+    HAL_StatusTypeDef status;
+    TorqueArmStep next;
+    uint32_t now;
+
+    if (slot->torque_phase != MOTOR_MGR_TORQUE_MODE_ARMING) return;
+
+    now = HAL_GetTick();
+
+    /* 时间未到就返回：主循环仍在这一轮里收CAN、收串口 */
+    if ((uint32_t)(now - slot->torque_step_tick) < TORQUE_STEP_MS) return;
+
+    next = TORQUE_ARM_NONE;
+    status = HAL_OK;
+
+    switch (slot->torque_arm_step)
+    {
+        case TORQUE_ARM_LIMITS:
+            /* 必须最先：限流要在电机可能有出力**之前**就位。
+             * 顺序反过来会留出一段没有限流的窗口。
+             */
+            status = Motor_SetLimits(slot->can, slot->motor.node_id,
+                                     slot->cfg->max_velocity_rev_s,
+                                     slot->torque_arm_current_lim_a);
+            next = TORQUE_ARM_IDLE;
+            break;
+
+        case TORQUE_ARM_IDLE:
+            /* 发之前先记下当前心跳时间，下一步才判得出"这是新心跳"。
+             * 不记的话那个判断会退化成"心跳时间不为0"——恒真。
+             */
+            slot->torque_heartbeat_tick = slot->motor.heartbeat_tick;
+            status = Motor_SetAxisState(slot->can, slot->motor.node_id,
+                                        STW_STATE_IDLE);
+            next = TORQUE_ARM_WAIT_IDLE;
+            break;
+
+        case TORQUE_ARM_WAIT_IDLE:
+            /* 等驱动器自己报IDLE。不能只看"发过IDLE帧了"——
+             * 位置保持中的电机还在闭环里出力，发出去和生效之间隔着驱动器。
+             */
+            if (slot->motor.heartbeat_tick != slot->torque_heartbeat_tick &&
+                slot->motor.axis_state == STW_STATE_IDLE)
+            {
+                slot->torque_arm_step = TORQUE_ARM_MODE;
+                slot->torque_step_tick = now;
+            }
+            return;
+
+        case TORQUE_ARM_MODE:
+            status = Motor_SetTorqueMode(slot->can, slot->motor.node_id);
+            next = TORQUE_ARM_ZERO_TORQUE;
+            break;
+
+        case TORQUE_ARM_ZERO_TORQUE:
+            /* 显式给0，不依赖input_torque的上电初值。
+             * 切模式的那一瞬间驱动器手里是什么值，这一层无权假设。
+             */
+            status = Motor_SetTorque(slot->can, slot->motor.node_id, 0.0f);
+            next = TORQUE_ARM_CLOSED_LOOP;
+            break;
+
+        case TORQUE_ARM_CLOSED_LOOP:
+            slot->torque_heartbeat_tick = slot->motor.heartbeat_tick;
+            status = Motor_SetAxisState(slot->can, slot->motor.node_id,
+                                        STW_STATE_CLOSED_LOOP);
+            next = TORQUE_ARM_WAIT_CLOSED_LOOP;
+            break;
+
+        case TORQUE_ARM_WAIT_CLOSED_LOOP:
+            if (slot->motor.heartbeat_tick != slot->torque_heartbeat_tick &&
+                slot->motor.axis_state == STW_STATE_CLOSED_LOOP)
+            {
+                slot->torque_arm_step = TORQUE_ARM_APPLY;
+                slot->torque_step_tick = now;
+            }
+            return;
+
+        case TORQUE_ARM_APPLY:
+            status = Motor_SetTorque(slot->can, slot->motor.node_id,
+                                     slot->torque_nm);
+            next = TORQUE_ARM_NONE;
+            break;
+
+        default:
+            /* 步进值不在枚举里：状态机坏了，收干净比继续往下走安全 */
+            EndTorqueAndStop(slot, MOTOR_MGR_TORQUE_END_ABORTED);
+            return;
+    }
+
+    if (status == HAL_BUSY)
+    {
+        /* 队列满不是错误，下一轮再来。不推进步骤，也不刷新总超时起点 */
+        slot->torque_step_tick = HAL_GetTick();
+        return;
+    }
+
+    if (status != HAL_OK)
+    {
+        /* 硬错误（总线没起来、参数非法）：重发不会成功 */
+        EndTorqueAndStop(slot, MOTOR_MGR_TORQUE_END_ABORTED);
+        return;
+    }
+
+    if (next == TORQUE_ARM_NONE)
+    {
+        /* 最后一步：力矩真的发出去了，从这一刻起才计生效时长和到期时刻。
+         * torque_expire_tick不能在接受请求那一刻就算——中间隔着整条进入序列，
+         * 序列走多久，操作者实际能观察到的出力时间就少多久。
+         */
+        MotorManager_EventInfo info = {0};
+
+        slot->torque_arm_step = TORQUE_ARM_NONE;
+        slot->torque_phase = MOTOR_MGR_TORQUE_MODE_ACTIVE;
+        slot->torque_applied_tick = HAL_GetTick();
+        slot->torque_expire_tick = slot->torque_applied_tick +
+                                   slot->torque_duration_ms;
+
+        info.angle_deg = OutputAngleDeg(slot);
+        info.torque_nm = slot->torque_nm;
+        EmitEvent(MOTOR_MGR_EVENT_TORQUE_MODE_APPLIED, slot->motor.node_id, &info);
+        return;
+    }
+
+    slot->torque_arm_step = next;
+    slot->torque_step_tick = HAL_GetTick();
+}
+
 /* 运行期监控：启动流程走完之后，软件以为电机在跑（run_requested=1），
  * 但驱动器可能因为总线中断、自身报错或看门狗而退出了闭环。
  * 这种脱节不出声，后果是S/R只更新速度却不重新启动、P和Z被运行标记挡住。
@@ -1228,6 +1797,16 @@ static void MonitorRunning(MotorSlot *slot)
         return;
     }
 
+    /* 力矩生效期间不参与"与驱动器脱节"的判定。
+     *
+     * 力矩模式的进入序列里本来就有一站是IDLE（刻意的，见TorqueArmStep），
+     * 拿"不在闭环"去判它，序列第一步就会被自己判成脱节并清掉run_requested。
+     * 而力矩自己那套判定在ProcessTorqueService里，比这里严：
+     * 它多管了角度、转速、反馈和到期，而且收手时会真的发帧再登记停止。
+     * 两套都跑的话，这套只会抢在前面把一个还在正常推进的序列掐掉。
+     */
+    if (TorqueIsBusy(slot) != 0U) return;
+
     uint32_t now = HAL_GetTick();
     uint8_t release_reason;
 
@@ -1425,6 +2004,50 @@ void MotorManager_Process(void)
         MonitorNodeHealth(&motors[i]);
     }
 
+    /* 急停还在锁存中，就把"还没在停"的电机按回停止流程。
+     *
+     * 为什么不能只在按下那一刻调一次RequestStopAll：停止会失败
+     * （STOP_UNCONFIRMED，驱动器没回IDLE心跳）。失败之后run_requested仍然是1，
+     * 但没有任何东西会再试一次——操作者按下急停时人可能正扶着关节，
+     * 不该还要求他盯着串口手动重发X。所以每轮补一次，
+     * 只要这台还有运行请求、又不在停止流程里（含失败态），就重新登记。
+     *
+     * 用RequestStop而不是TripProtectionStop：后者会顺带再报一次事件，
+     * 而EMERGENCY_STOP的语义是"急停被触发了"这件事本身，只该在锁存那一刻报一次。
+     * 停止重试的结果由已有的STOP_UNCONFIRMED如实报出来，那才是它该有的粒度。
+     *
+     * 从没出现过心跳的节点（配置表里的预留条目）不再补：按下那一刻的
+     * RequestStopAll已经把它们登记过了，它们一帧都不发、两秒后必然报
+     * STOP_UNCONFIRMED；在这里补的只会是同样一条消息每两秒重复一次，
+     * 而台架上"配置了八台只接了四台"是常态，那样会把真正重要的行冲掉。
+     *
+     * 位置放在停止推进之前：这一轮新登记的停止能立刻走第一步。
+     */
+    if (estop_latched != 0U)
+    {
+        for (uint8_t i = 0U; i < node_count; i++)
+        {
+            if (motors[i].motor.run_requested == 0U) continue;
+            if (MotorNeverSeen(&motors[i].motor) != 0U) continue;
+
+            (void)MotorManager_RequestStop(motors[i].motor.node_id);
+        }
+    }
+
+    /* 力矩的判定和到期收手排在停止推进之前。
+     *
+     * 顺序有实际后果：这样"撤力矩那一帧"和"停止流程第一帧IDLE"会落在
+     * 同一轮里前后脚发出去。倒过来的话要多等一轮，那一轮里力矩还在出力。
+     * 发送FIFO有3格，两帧放得下。
+     *
+     * 放在急停补登记之后：急停那一轮已经把停止登记上了，
+     * 这里看到stop_step非NONE就直接收状态、不再重复登记。
+     */
+    for (uint8_t i = 0U; i < node_count; i++)
+    {
+        ProcessTorqueService(&motors[i]);
+    }
+
     /* 先推进所有停止任务，再考虑启动，停止优先 */
     for (uint8_t i = 0U; i < node_count; i++)
     {
@@ -1435,9 +2058,13 @@ void MotorManager_Process(void)
     {
         if (motors[i].stop_step == MOTOR_STOP_NONE)
         {
-            /* 两条启动流程互斥，同时最多只有一条在推进 */
+            /* 三条启动流程互斥，同时最多只有一条在推进：
+             * 力矩探针的受理条件里有"没有启动流程在推进"，
+             * 两条启动流程的受理条件里有"没有力矩在下发"。
+             */
             ProcessPositionStart(&motors[i]);
             ProcessSpeedStart(&motors[i]);
+            ProcessTorqueArm(&motors[i]);
         }
     }
 
@@ -1583,6 +2210,23 @@ MotorManager_Result MotorManager_GetStatus(uint8_t node_id,
         out->position_error_deg = angle - slot->position_target_deg;
     }
 
+    /* 力矩。phase原样给出，让调用方能分出ARMING和两个ACTIVE——
+     * ARMING期间**力矩还没出力**，把这三档合成一个"有力矩"
+     * 会让人以为关节已经在受力了。
+     */
+    out->torque_phase = (uint8_t)slot->torque_phase;
+    out->torque_nm = slot->torque_nm;
+
+    /* 剩余时间只在真的出力之后才有意义。用带符号的差算，
+     * 理由和ProcessTorqueService里那条到期判定一样。
+     */
+    if (TorqueIsApplied(slot) != 0U)
+    {
+        int32_t remain = (int32_t)(slot->torque_expire_tick - now);
+
+        if (remain > 0) out->torque_remaining_ms = (uint32_t)remain;
+    }
+
     return MOTOR_MGR_ACCEPTED;
 }
 
@@ -1643,10 +2287,33 @@ static MotorManager_Result PrepareTarget(MotorSlot *slot,
 
     if (target_rev == NULL) return MOTOR_MGR_REJECTED_ARG;
 
+    /* 急停排在所有检查之前：下面那些拒绝原因（停止未确认、没有零点、
+     * 没按P……）在急停期间多半也同时成立，但操作者需要看到的是"急停锁着"，
+     * 而不是随便哪一条。挑一个碰巧先命中的报出去，会把人引到错的方向上。
+     */
+    if (estop_latched != 0U)
+    {
+        return MOTOR_MGR_REJECTED_ESTOP;
+    }
+
     /* 停止确认之前，任何目标都不允许下发 */
     if (slot->stop_step != MOTOR_STOP_NONE)
     {
         return MOTOR_MGR_REJECTED_STOP_PENDING;
+    }
+
+    /* 力矩生效期间不允许改位置目标。
+     *
+     * 这不是"忙不过来"，是**那一帧本身就有歧义**：0x0C的后4字节就是
+     * 力矩前馈字段，新目标发出去的同时必然把前馈写成0。
+     * 让这一帧过去，驱动器那边前馈没了，而本模块的torque_phase还是FF_ACTIVE，
+     * 两边从此对"现在有没有在前馈"记着不同的答案——之后到期撤下时
+     * 会去重发一个力矩为0的目标，看上去无害，实际上是把关节拉回旧目标。
+     * 想改目标就先把力矩撤掉，这是个明确的、看得见的动作。
+     */
+    if (TorqueIsBusy(slot) != 0U)
+    {
+        return MOTOR_MGR_REJECTED_BUSY;
     }
 
     /* 必须等启动流程确认闭环后，才能发送位置目标 */
@@ -1723,10 +2390,27 @@ MotorManager_Result MotorManager_StartPosition(uint8_t node_id)
 
     uint32_t now = HAL_GetTick();
 
+    /* 急停锁存期间不登记任何启动流程。放在其它拒绝原因之前，
+     * 理由同PrepareTarget：急停期间这些条件往往同时成立。
+     */
+    if (estop_latched != 0U) return MOTOR_MGR_REJECTED_ESTOP;
+
     /* 停止确认之前不允许重新启动，避免和停止流程抢状态 */
     if (slot->stop_step != MOTOR_STOP_NONE)
     {
         return MOTOR_MGR_REJECTED_STOP_PENDING;
+    }
+
+    /* 力矩生效期间不允许启动，两条路线各有各的理由：
+     *   力矩模式下这条流程会把控制模式从1改成3，一个"给恒定力"的请求
+     *   会当场变成"往某个位置推"，而且推的目标是这条流程自己选的；
+     *   前馈模式下它会先发IDLE，电机退出闭环，前馈跟着变成纯力矩，
+     *   正好绕过了前馈"位置环兜着"那个前提。
+     * 两种都不是"稍等一下再启动"，是启动的动作本身把力矩的语义改掉了。
+     */
+    if (TorqueIsBusy(slot) != 0U)
+    {
+        return MOTOR_MGR_REJECTED_BUSY;
     }
 
     /* 启动流程占用中或已经在运行，都要先退出闭环 */
@@ -1787,6 +2471,13 @@ MotorManager_Result MotorManager_StartVelocity(uint8_t node_id,
     if (slot == NULL) return MOTOR_MGR_REJECTED_NODE;
     if (!isfinite(velocity_rev_s)) return MOTOR_MGR_REJECTED_ARG;
 
+    /* 同上：急停期间的调速请求一律拒绝。
+     * 注意这与StartVelocity的另一条分支不同——已经在速度模式下运行时
+     * 这里走的是"直接更新速度"那条路，那条同样要挡，
+     * 所以检查放在函数开头而不是下面那个分支里。
+     */
+    if (estop_latched != 0U) return MOTOR_MGR_REJECTED_ESTOP;
+
     /* 速度上限来自该电机的固定配置，单位仍是电机轴转/秒。
      * 超限直接拒绝、一帧不发：静默截断会让操作者以为电机在按他给的速度转。
      * 方向只有±1，取绝对值比较即可，不必区分符号。
@@ -1810,6 +2501,19 @@ MotorManager_Result MotorManager_StartVelocity(uint8_t node_id,
     /* 位置或速度启动还没走完时，不允许插入新的启动任务 */
     if (slot->start_step != POS_START_NONE ||
         slot->speed_step != SPEED_START_NONE)
+    {
+        return MOTOR_MGR_REJECTED_BUSY;
+    }
+
+    /* 力矩生效期间不允许调速。
+     *
+     * 0x0C、0x0D、0x0E三条命令写的是驱动器里**同一个**input_torque字段
+     * （0x0C/0x0D的"前馈"就是0x0E的"目标"，只是同一件事的三个入口）。
+     * 所以一帧0x0D会把正在出的力矩改成它后4字节里那个数——也就是0。
+     * 本模块的torque_nm还是原值，两边从这一刻起对不上，
+     * 之后到期撤下时给的是本模块记的那个数，不是真正在出的那个数。
+     */
+    if (TorqueIsBusy(slot) != 0U)
     {
         return MOTOR_MGR_REJECTED_BUSY;
     }
@@ -1892,6 +2596,13 @@ MotorManager_Result MotorManager_SetZero(uint8_t node_id)
     MotorSlot *slot = FindMotor(node_id, ANY_BUS_INDEX);
     if (slot == NULL) return MOTOR_MGR_REJECTED_NODE;
 
+    /* 急停期间不允许置零。置零本身不发CAN、不会让电机动，
+     * 但它会把"当前这个位置"变成之后所有目标的参考基准，
+     * 而急停期间操作者很可能正扶着关节做处置——那一刻的零点是应急动作的产物，
+     * 不该被当成工作零点记下来。解除之后重新按Z是明确的动作，那时再说。
+     */
+    if (estop_latched != 0U) return MOTOR_MGR_REJECTED_ESTOP;
+
     if (slot->stop_step != MOTOR_STOP_NONE)
     {
         return MOTOR_MGR_REJECTED_STOP_PENDING;
@@ -1950,12 +2661,231 @@ MotorManager_Result MotorManager_SetPosition(uint8_t node_id, float angle_deg)
     if (status == HAL_BUSY) return MOTOR_MGR_REJECTED_TX_BUSY;
     if (status != HAL_OK) return MOTOR_MGR_REJECTED_TX_ERROR;
 
+    /* 记下"确实上过总线的那个目标"。力矩前馈撤下时要重发它，
+     * 所以只能记真的入队成功的值——语义和speed_*_rev_s一致。
+     * 位置和力矩用的是同一个字段（0x0C的byte0~3），这一点不能忘。
+     */
+    slot->last_target_rev = target_rev;
+    slot->last_target_valid = 1U;
+
     /* 登记到位跟踪必须排在这一行之后。放在前面的话，帧没发出去时
      * 也会开始计时，三秒后报一条"没到位"——而驱动器压根不知道要去哪。
      */
     StartArrivalTracking(slot, angle_deg, HAL_GetTick());
 
     return MOTOR_MGR_ACCEPTED_SENT;
+}
+
+/* 两条力矩路线共用的受理检查。只检查和读状态，**不发送任何帧**。
+ *
+ * 比SetPosition那一整套更严，逐条理由：
+ *
+ * "必须在位置保持中"两边都要求。
+ *   前馈要它，因为前馈就搭在0x0C那一帧上，没有位置目标就没法构造那一帧；
+ *   力矩模式同样要它——先按P意味着这个关节已经被人控制住、零点有效、
+ *   反馈新鲜，操作者手里有一个明确的"起点"。直接从IDLE进力矩模式
+ *   是在一片空白上给力：不知道关节现在受多大力，也没有可回退的位置。
+ *
+ * "必须已经停稳"不能省。还在动的时候给一个固定力矩，量到的是
+ * "惯性+重力+前馈"的合成结果，分不出前馈自己的大小；
+ * 力矩模式下更直接——给一台正在转的电机加恒力矩就是加速它。
+ *
+ * "不能已有启动流程在推进"理由同SetPosition：那两步流程会改模式、
+ * 会重发目标帧，和力矩抢同一批寄存器。
+ */
+static MotorManager_Result TorqueProbeGate(const MotorSlot *slot,
+                                           float torque_nm,
+                                           uint32_t duration_ms)
+{
+    uint32_t now = HAL_GetTick();
+
+    /* 急停排第一，理由同PrepareTarget：急停期间下面这些条件往往同时成立，
+     * 操作者需要看到的是"急停锁着" */
+    if (estop_latched != 0U) return MOTOR_MGR_REJECTED_ESTOP;
+
+    if (slot->stop_step != MOTOR_STOP_NONE)
+    {
+        return MOTOR_MGR_REJECTED_STOP_PENDING;
+    }
+
+    if (TorqueIsBusy(slot) != 0U ||
+        slot->start_step != POS_START_NONE ||
+        slot->speed_step != SPEED_START_NONE)
+    {
+        return MOTOR_MGR_REJECTED_BUSY;
+    }
+
+    if (slot->motor.zero_valid == 0U) return MOTOR_MGR_REJECTED_NO_ZERO;
+
+    if (slot->position_requested == 0U ||
+        slot->motor.run_requested == 0U)
+    {
+        return MOTOR_MGR_REJECTED_NEEDS_P;
+    }
+
+    if (!MotorOnline(&slot->motor, now) ||
+        slot->motor.axis_state != STW_STATE_CLOSED_LOOP ||
+        slot->motor.axis_error != 0U)
+    {
+        return MOTOR_MGR_REJECTED_NOT_READY;
+    }
+
+    if (!FeedbackFresh(&slot->motor, now) ||
+        !isfinite(slot->motor.position_rev) ||
+        !isfinite(slot->motor.velocity_rev_s))
+    {
+        return MOTOR_MGR_REJECTED_NO_FEEDBACK;
+    }
+
+    if (fabsf(slot->motor.velocity_rev_s) > MOTOR_STOPPED_REV_S)
+    {
+        return MOTOR_MGR_REJECTED_MOVING;
+    }
+
+    /* 量程判定：0被拒掉不是因为危险，是因为那一帧换算完就等于没发，
+     * 操作者会以为"这个力矩不起作用"，白做一次实验。
+     */
+    if (!isfinite(torque_nm) ||
+        fabsf(torque_nm) < TORQUE_PROBE_MIN_NM ||
+        fabsf(torque_nm) > TORQUE_PROBE_MAX_NM)
+    {
+        return MOTOR_MGR_REJECTED_PROBE_RANGE;
+    }
+
+    if (duration_ms < TORQUE_PROBE_MIN_MS ||
+        duration_ms > TORQUE_PROBE_MAX_MS)
+    {
+        return MOTOR_MGR_REJECTED_PROBE_RANGE;
+    }
+
+    return MOTOR_MGR_ACCEPTED;
+}
+
+MotorManager_Result MotorManager_ProbeTorqueFeedForward(
+    uint8_t node_id,
+    float torque_nm,
+    uint32_t duration_ms)
+{
+    if (manager_ready == 0U) return MOTOR_MGR_REJECTED_NOT_INIT;
+
+    MotorSlot *slot = FindMotor(node_id, ANY_BUS_INDEX);
+    if (slot == NULL) return MOTOR_MGR_REJECTED_NODE;
+
+    MotorManager_Result gate = TorqueProbeGate(slot, torque_nm, duration_ms);
+
+    if (gate != MOTOR_MGR_ACCEPTED) return gate;
+
+    /* 没有可重发的位置目标就不给前馈：前馈是搭在0x0C上的，
+     * 不知道要发到哪个转数就构造不出那一帧，之后也撤不下来。
+     * 走到这里position_requested必然为1（Gate查过），所以这个字段
+     * 只可能是"P的保持帧没发出去"——那是队列满，不是配置错。
+     */
+    if (slot->last_target_valid == 0U) return MOTOR_MGR_REJECTED_NO_HOLD;
+
+    /* 正在跟踪一个位置目标时不给：量到的是位置环输出和前馈的合成结果，
+     * 分不出前馈自己的大小；而且这时转速本来就高，会撞上转速越限判定。
+     * 两次探针之间至少隔着一次"到位"，这是刻意的。
+     */
+    if (slot->position_commanded != 0U) return MOTOR_MGR_REJECTED_MOVING;
+
+    HAL_StatusTypeDef status = Motor_SetPositionWithTorqueFeedForward(
+        slot->can, slot->motor.node_id, slot->last_target_rev, torque_nm);
+
+    if (status == HAL_BUSY) return MOTOR_MGR_REJECTED_TX_BUSY;
+    if (status != HAL_OK) return MOTOR_MGR_REJECTED_TX_ERROR;
+
+    uint32_t now = HAL_GetTick();
+
+    slot->torque_phase = MOTOR_MGR_TORQUE_FF_ACTIVE;
+    slot->torque_nm = torque_nm;
+    slot->torque_duration_ms = duration_ms;
+    slot->torque_applied_tick = now;
+    slot->torque_expire_tick = now + duration_ms;
+    slot->torque_veltrip_tick = 0U;
+
+    /* 前馈是同步生效的：那一帧已经入队，不需要再等驱动器回报什么。
+     * 这里直接报APPLIED，和力矩模式那条要等心跳的路径区别就在这里。
+     */
+    MotorManager_EventInfo info = {0};
+    info.angle_deg = OutputAngleDeg(slot);
+    info.torque_nm = torque_nm;
+    EmitEvent(MOTOR_MGR_EVENT_TORQUE_FF_APPLIED, slot->motor.node_id, &info);
+
+    return MOTOR_MGR_ACCEPTED_SENT;
+}
+
+MotorManager_Result MotorManager_ClearTorque(uint8_t node_id)
+{
+    if (manager_ready == 0U) return MOTOR_MGR_REJECTED_NOT_INIT;
+
+    MotorSlot *slot = FindMotor(node_id, ANY_BUS_INDEX);
+    if (slot == NULL) return MOTOR_MGR_REJECTED_NODE;
+
+    if (TorqueIsBusy(slot) == 0U) return MOTOR_MGR_REJECTED_ARG;
+
+    /* 进入序列还没走完时没有力矩要撤，但**必须把序列取消掉**，
+     * 否则下一轮它自己就走到了给力矩那一步。EndTorque是同步的，
+     * 这里不涉及发送，也不存在"撤不掉"。
+     */
+    EndTorqueAndStop(slot, MOTOR_MGR_TORQUE_END_REQUESTED);
+
+    return MOTOR_MGR_ACCEPTED;
+}
+
+MotorManager_Result MotorManager_StartTorqueMode(
+    uint8_t node_id,
+    float torque_nm,
+    uint32_t duration_ms,
+    float current_lim_a)
+{
+    if (manager_ready == 0U) return MOTOR_MGR_REJECTED_NOT_INIT;
+
+    MotorSlot *slot = FindMotor(node_id, ANY_BUS_INDEX);
+    if (slot == NULL) return MOTOR_MGR_REJECTED_NODE;
+
+    MotorManager_Result gate = TorqueProbeGate(slot, torque_nm, duration_ms);
+
+    if (gate != MOTOR_MGR_ACCEPTED) return gate;
+
+    /* 电流上限没有默认值。给0等于把电机限死，看上去和"没接线"一样，
+     * 会把一次接线问题伪装成一次模式问题。
+     */
+    if (!isfinite(current_lim_a) ||
+        current_lim_a < TORQUE_PROBE_MIN_A ||
+        current_lim_a > TORQUE_PROBE_MAX_A)
+    {
+        return MOTOR_MGR_REJECTED_PROBE_RANGE;
+    }
+
+    /* 位置模式到此为止。
+     *
+     * position_requested清零是**如实记录**，不是"顺手关掉"：进入序列
+     * 第二步就是IDLE，这个关节确实已经不在位置模式了。留着它会让
+     * GetStatus报"位置保持中"，也会让MonitorNodeHealth的反馈丢失分支
+     * 按位置模式处理（只上报不停机）——而力矩模式下反馈丢了必须停机。
+     *
+     * run_requested保持1：驱动器那边确实会在闭环里出力，
+     * 这个是软件主动要求的，和位置模式下的含义一致。
+     */
+    slot->torque_phase = MOTOR_MGR_TORQUE_MODE_ARMING;
+    slot->torque_arm_step = TORQUE_ARM_LIMITS;
+    slot->torque_step_tick = HAL_GetTick();
+    slot->torque_begin_tick = slot->torque_step_tick;
+    slot->torque_expire_tick = 0U;   /* 给上力矩那一刻才算得出来 */
+    slot->torque_veltrip_tick = 0U;
+    slot->torque_applied_tick = 0U;
+    slot->torque_nm = torque_nm;
+    slot->torque_duration_ms = duration_ms;
+    slot->torque_arm_current_lim_a = current_lim_a;
+
+    slot->position_requested = 0U;
+
+    /* 到位跟踪就此作废：这个目标不会再走到了，留着它只会让
+     * MonitorArrival在几毫秒后报一条"没到位"。
+     */
+    ClearArrivalTracking(slot);
+
+    return MOTOR_MGR_ACCEPTED;
 }
 
 MotorManager_GroupOutcome MotorManager_SetGroupPositions(
@@ -2179,6 +3109,10 @@ static void ProcessGroupSend(void)
      */
     StartArrivalTracking(slot, group_send.angle_deg[index], now);
 
+    /* 和单台SetPosition一样，记下确实上过总线的目标转数 */
+    slot->last_target_rev = target_rev;
+    slot->last_target_valid = 1U;
+
     group_send.sent++;
     group_send.next++;
 
@@ -2258,6 +3192,60 @@ uint8_t MotorManager_RequestStopAll(void)
     }
 
     return scheduled;
+}
+
+/* ------------------------------------------------------------------
+ * 急停
+ * ------------------------------------------------------------------ */
+
+void MotorManager_RequestEmergencyStop(void)
+{
+    uint8_t was_latched = estop_latched;
+
+    /* 先锁存再登记停止：反过来的话，两者之间有一小段"已经开始停、
+     * 但新目标还能进来"的窗口，而急停恰恰要在那一瞬间把门关上。
+     */
+    estop_latched = 1U;
+
+    /* 为什么直接调RequestStopAll，而不是像另两道保护那样
+     * 只对"有运行请求"的电机动手：
+     *
+     * 越限和主机失联都是"某个条件成立"，那个条件本身已经限定了范围
+     * （只有速度模式会越限，只有run_requested的电机才受失联影响）。
+     * 急停没有这个限定——它是操作者看着现场说"停"，而现场什么样
+     * 恰好是软件不知道的事。一台软件认为"没在跑"的电机，可能因为
+     * 前面某一帧没发出去、或驱动器自己还在闭环里，实际正在出力。
+     *
+     * 代价是给已经停着的电机也发一帧IDLE，多几帧CAN流量；
+     * 收益是无论软件状态对不对，每台都收到了一条明确的"回IDLE"。
+     * 这个方向上宁滥勿缺。仍然受"从没出现过的节点不发帧"约束，
+     * 不会因为按了急停就把总线打进bus-off。
+     */
+    (void)MotorManager_RequestStopAll();
+
+    /* 重复请求不重复报：急停的语义是"已经停着了"，
+     * 操作者连按几下、或者上位机重发，都不该刷屏。
+     * 只在"从没锁存过"到"锁存"这一次翻转上报。
+     */
+    if (was_latched == 0U)
+    {
+        EmitEvent(MOTOR_MGR_EVENT_EMERGENCY_STOP,
+                  MOTOR_MANAGER_INVALID_NODE, NULL);
+    }
+}
+
+void MotorManager_ClearEmergencyStop(void)
+{
+    /* 已经登记的停止流程不撤回：这里只把"拒绝新动作"这道门打开，
+     * 不干预任何正在进行的停止。解除后的状态由IDLE_CONFIRMED回答，
+     * 不由这个函数回答。
+     */
+    estop_latched = 0U;
+}
+
+uint8_t MotorManager_IsEmergencyStopped(void)
+{
+    return estop_latched;
 }
 
 /* ------------------------------------------------------------------
