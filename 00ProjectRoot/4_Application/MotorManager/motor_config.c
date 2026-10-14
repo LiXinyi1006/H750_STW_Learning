@@ -162,6 +162,22 @@ MotorConfig_Error MotorConfig_Validate(const MotorConfig *configs,
             return MOTOR_CONFIG_ERR_NODE_ID;
         }
 
+        /* 节点ID 0 整段（0x00~0x1F）已被非电机设备占用。
+         *
+         * DM-IMU-L1 沿用它自己的ID方案：从机ID默认0x10、主机ID默认0x11，
+         * 而这两个值按本项目的编码 (节点号<<5)|命令 正好落在"节点0"的
+         * 命令槽里。允许节点0，就等于允许总线上同时存在"电机0x11"和
+         * "IMU的0x11"。
+         *
+         * 分发表是按ID匹配的，先登记的那个赢，另一路静默失效。
+         * 这种错的表面现象只是"某台电机时好时坏"，在串口上
+         * 和接触不良完全分不开——所以在配置阶段就挡掉，不留到现场。
+         */
+        if (cfg->node_id == 0U)
+        {
+            return MOTOR_CONFIG_ERR_NODE_RESERVED;
+        }
+
         /* 节点ID必须全表唯一：否则一条按节点号的请求不知道发给谁，
          * 收帧时也无法判断该更新哪一条记录。
          */

@@ -1,5 +1,8 @@
 #include "motor_test.h"
 #include "motor_manager.h"
+#include "motion_observer.h"
+#include "imu_demo.h" /* IMU演示：只读，不产生任何电机命令 */
+#include "imu_follow.h" /* 单关节位置跟随：只走位置环，不碰FF/TQ */
 #include "bsp_uart.h" /* 串口字节由板级中断缓冲区提供 */
 #include "bsp_key.h"  /* 板载按键：急停的触发源。管理层不认识它 */
 #include "main.h" /* 应用决定LED提示，设备驱动不依赖板载LED */
@@ -52,6 +55,121 @@ static void UART_Print(const char *text)
     (void)BSP_UART_Write((const uint8_t *)text, (uint16_t)strlen(text));
 }
 
+/* CANRAW：采集CAN1三秒，按完整ID汇总，最多保留32个不同ID。
+ * 不逐帧打印：电机反馈频繁，逐帧打印会淹没IMU并占满串口。
+ * 每个ID保留最后一帧和累计数量；结束后每100ms只打印一条。
+ * 所有操作在主循环中完成，没有新增FIFO读取者或CAN发送。 */
+#define CAN_RAW_IDS 32U
+#define CAN_RAW_WINDOW_MS 3000U
+static struct
+{
+    uint8_t phase; /* 0=关闭，1=采集，2=输出 */
+    uint8_t used;
+    uint8_t printed;
+    uint32_t start_tick;
+    uint32_t print_tick;
+    uint32_t total;
+    uint32_t untracked;
+    struct
+    {
+        BSP_CAN_Frame frame;
+        uint32_t count;
+        uint32_t last_ms;
+    } rows[CAN_RAW_IDS];
+} can_raw;
+
+static void CaptureCanRaw(uint8_t bus, const BSP_CAN_Frame *frame, void *user)
+{
+    (void)user;
+    if (bus != 0U || can_raw.phase != 1U) return;
+    uint32_t elapsed = (uint32_t)(HAL_GetTick() - can_raw.start_tick);
+    if (elapsed >= CAN_RAW_WINDOW_MS) return;
+    can_raw.total++;
+    uint8_t index;
+    for (index = 0U; index < can_raw.used; index++)
+        if (can_raw.rows[index].frame.id == frame->id) break;
+    if (index == can_raw.used)
+    {
+        if (can_raw.used >= CAN_RAW_IDS)
+        {
+            can_raw.untracked++; /* 表已满时未记录的帧数，不能冒充完整抓包 */
+            return;
+        }
+        can_raw.used++;
+    }
+    can_raw.rows[index].frame = *frame;
+    can_raw.rows[index].count++;
+    can_raw.rows[index].last_ms = elapsed;
+}
+
+static void HandleCanRaw(const char *args)
+{
+    if (strcmp(args, "OFF") == 0)
+    {
+        can_raw.phase = 0U;
+        UART_Print("CANRAW OFF\r\n");
+        return;
+    }
+    if (*args != '\0')
+    {
+        UART_Print("FORMAT: CANRAW / CANRAW OFF\r\n");
+        return;
+    }
+    if (can_raw.phase != 0U)
+    {
+        UART_Print("CANRAW BUSY: WAIT OR SEND CANRAW OFF\r\n");
+        return;
+    }
+    memset(&can_raw, 0, sizeof(can_raw));
+    can_raw.start_tick = HAL_GetTick();
+    can_raw.phase = 1U;
+    UART_Print("CANRAW CAN1: CAPTURE 3000ms, STANDARD CLASSIC DATA ONLY; READ ONLY\r\n");
+}
+
+static void ProcessCanRaw(void)
+{
+    uint32_t now = HAL_GetTick();
+    char text[160];
+    if (can_raw.phase == 1U &&
+        (uint32_t)(now - can_raw.start_tick) >= CAN_RAW_WINDOW_MS)
+    {
+        can_raw.phase = 2U;
+        can_raw.print_tick = now;
+        snprintf(text, sizeof(text),
+                 "CANRAW SUMMARY CAN1 window=3000ms frames=%lu ids=%u untracked=%lu\r\n",
+                 (unsigned long)can_raw.total, (unsigned int)can_raw.used,
+                 (unsigned long)can_raw.untracked);
+        UART_Print(text);
+    }
+    if (can_raw.phase != 2U ||
+        (uint32_t)(now - can_raw.print_tick) < 100U) return;
+    can_raw.print_tick = now;
+    if (can_raw.printed >= can_raw.used)
+    {
+        can_raw.phase = 0U;
+        UART_Print("CANRAW DONE (data=LAST FRAME PER ID; count=ALL FRAMES FOR ID)\r\n");
+        return;
+    }
+    uint8_t i = can_raw.printed++;
+    const BSP_CAN_Frame *frame = &can_raw.rows[i].frame;
+    snprintf(text, sizeof(text),
+             "CANRAW CAN1 id=0x%03lX len=%u count=%lu last_ms=%lu data=",
+             (unsigned long)frame->id, (unsigned int)frame->length,
+             (unsigned long)can_raw.rows[i].count,
+             (unsigned long)can_raw.rows[i].last_ms);
+    size_t used = strlen(text);
+    for (uint8_t n = 0U; n < frame->length && n < 8U; n++)
+    {
+        /* 固定8字节上限，160字节足够容纳完整行。 */
+        int added = snprintf(text + used, sizeof(text) - used, "%02X ",
+                             (unsigned int)frame->data[n]);
+        if (added < 0 || (size_t)added >= sizeof(text) - used) break;
+        used += (size_t)added;
+    }
+    (void)snprintf(text + used, sizeof(text) - used, "\r\n");
+    UART_Print(text);
+}
+
 /* 指令回复加节点前缀，便于区分是哪台电机的结果。 */
 static void Motor_Print(uint8_t node_id, const char *message)
 {
@@ -59,6 +177,76 @@ static void Motor_Print(uint8_t node_id, const char *message)
     snprintf(text, sizeof(text), "ID=%u %s",
              (unsigned int)node_id, message);
     UART_Print(text);
+}
+
+/* ------------------------------------------------------------------
+ * IMU位置跟随的接线
+ *
+ * 跟随算法本身全在ImuFollow里，本层只做两件它做不到的事：
+ *   1. 把IMU演示层的只读快照翻译成它认识的姿态结构；
+ *   2. 把它的输出接到串口，并在命令入口做冲突仲裁（见BlockIfFollowing）。
+ *
+ * 为什么用provider而不是让它直接调IMU_Demo_GetSnapshot：模拟输入必须能
+ * 只进测试构建。真实固件接的是这个函数，测试构建接的是自己造的假姿态流，
+ * 跟随模块本身一个字都不用改，也就**没有任何测试专用的代码进到固件里**。
+ *
+ * 这个函数必须是只读且非阻塞的：它在主循环里被调用。
+ * IMU_Demo_GetSnapshot内部不读FIFO、不刷时间戳，符合这个要求。
+ * ------------------------------------------------------------------ */
+
+static uint8_t FollowAttitudeSource(ImuFollow_Attitude *out, void *user)
+{
+    (void)user;
+
+    IMU_Demo_Snapshot snap;
+
+    if (IMU_Demo_GetSnapshot(&snap) == 0U) return 0U;
+
+    /* 注意这里**没有**把"IMU整体ONLINE"当成姿态可用：
+     * 加速度和角速度还在更新的时候欧拉角完全可能已经停了，
+     * 那时ONLINE仍然成立，而拿来的是一份不动的姿态。
+     * 所以only euler_* 这几个字段被用作新鲜度依据，
+     * online只作为一个附带信息放进去。
+     */
+    out->attached = snap.registered;
+    out->received = snap.euler_received;
+    out->fresh    = snap.euler_fresh;
+    out->age_ms   = snap.euler_age_ms;
+    out->seq      = snap.euler_seq;
+    out->frames   = snap.euler_frames;
+    out->roll_deg  = snap.roll_deg;
+    out->pitch_deg = snap.pitch_deg;
+    out->yaw_deg   = snap.yaw_deg;
+
+    return 1U;
+}
+
+static void FollowOutput(const char *text)
+{
+    UART_Print(text);
+}
+
+/* 跟随时这台电机被跟随占用，其它命令一律先拒绝。
+ *
+ * 为什么要挡：跟随每20ms下发一次目标，此时再插一条POS/P/Z进去，
+ * 两者会互相覆盖——电机在下一个控制周期就被跟随拽回去，操作者看到的是
+ * "命令发了但没反应"，而真正该做的是先FOLLOW OFF。
+ * Z更严重：重设零点会让跟随已经捕获的电机参考位置失去意义。
+ *
+ * X不在拒绝之列：停止本来就该能随时打断跟随，走的是另一条路
+ * （先取消跟随，再照常请求停止），见HandleCommand里的分支。
+ *
+ * 返回1表示已经拒绝并打印，调用方直接返回。
+ */
+static uint8_t BlockIfFollowing(uint8_t node_id, const char *what)
+{
+    if (ImuFollow_ControlledNode() != node_id) return 0U;
+
+    char text[112];
+    snprintf(text, sizeof(text),
+             "FOLLOWING: %s REJECTED, SEND FOLLOW OFF FIRST\r\n", what);
+    Motor_Print(node_id, text);
+    return 1U;
 }
 
 /* ------------------------------------------------------------------
@@ -496,6 +684,16 @@ static void OnManagerEvent(MotorManager_Event event,
             char angle[24];
             char text[128];
 
+            /* 先转告跟随层，再打印。
+             *
+             * 顺序在这里是有意义的：失联会让管理层给每台登记停止，
+             * 跟随下一拍也会因为"停止中"自己退出——但那样报出来的原因是
+             * "STOP PENDING"，看着像是有人按了停止，和"主机没了"要做的事
+             * 完全不同（后者要查上位机/网线）。转告一次，跟随就能把
+             * HOST LOST这个原因先锁存下来。
+             */
+            ImuFollow_NotifyHostLost();
+
             AngleText(info->angle_deg, angle, sizeof(angle));
             snprintf(text, sizeof(text),
                      "HOST LINK LOST: AUTO STOP SCHEDULED; ANGLE %s\r\n", angle);
@@ -744,6 +942,23 @@ static void HandleCommand(uint8_t node_id, uint8_t command)
      *
      * X不拦：停止本来就是急停要的结果。
      */
+    /* 跟随仲裁排在急停之前，是因为**它俩不会同时成立**：
+     * 急停一锁存，跟随下一拍就自己退出了，ControlledNode随即变成0xFF。
+     * 所以这里命中就说明没有急停，先说跟随这条更贴切。
+     */
+    if (command == 'X' || command == 'x')
+    {
+        /* X是对受控电机唯一放行的命令：停止必须能随时打断跟随。
+         * 先取消跟随、再照常请求停止——顺序不能反，
+         * 否则取消跟随那一步还会多下发一帧目标。
+         */
+        ImuFollow_NotifyExternalStop();
+    }
+    else if (BlockIfFollowing(node_id, "MOTOR COMMAND") != 0U)
+    {
+        return;
+    }
+
     if (command != 'X' && command != 'x' &&
         MotorManager_IsEmergencyStopped() != 0U)
     {
@@ -1057,6 +1272,34 @@ static void HandleGroup(char *args)
     {
         UART_Print("FORMAT: GROUP 8:5 1:-5\r\n");
         return;
+    }
+
+    /* 整组只要含受控节点就整组拒绝，不把那一台挑出来跳过。
+     *
+     * 为什么不是"跳过它、发其余的"：GROUP的语义是一次协调动作，
+     * 少发一台之后那台电机会被跟随拽走、其余的按目标走，
+     * 操作者拿到的是一个自己没有要求的姿态，而且从回复上看不出来。
+     * 整组拒绝至少是明确的。
+     */
+    {
+        uint8_t controlled = ImuFollow_ControlledNode();
+
+        if (controlled != 0xFFU)
+        {
+            for (uint8_t i = 0U; i < count; i++)
+            {
+                if (targets[i].node_id == controlled)
+                {
+                    char text[112];
+                    snprintf(text, sizeof(text),
+                             "GROUP REJECTED: ID %u IS FOLLOWING, "
+                             "SEND FOLLOW OFF FIRST\r\n",
+                             (unsigned int)controlled);
+                    UART_Print(text);
+                    return;
+                }
+            }
+        }
     }
 
     /* 第二部分：整组检查通过后受理。
@@ -1416,6 +1659,14 @@ static void HandleTorque(const char *name, char *args)
 
     if (ParseNodeId(&args, &node_id) == 0U) return;
 
+    /* 跟随期间三条力矩命令一律拒绝。
+     * 位置目标那一帧和FF前馈共用同一条0x0C，跟随一旦下发目标，
+     * 前馈就被抹成0了；而TQ模式会直接拆掉位置环，跟随下一步就会
+     * 因为"不在闭环"退出——那是一条会把力矩留在关节上的退出路径。
+     * 所以这里先挡住，让操作者显式决定要哪一个。
+     */
+    if (BlockIfFollowing(node_id, "TORQUE COMMAND") != 0U) return;
+
     if (strcmp(name, "TCLEAR") == 0)
     {
         if (*args != '\0')
@@ -1510,6 +1761,76 @@ static void HandleTorque(const char *name, char *args)
  * 整行命令
  * ------------------------------------------------------------------ */
 
+/* 只观察一台关节。不会调用任何电机控制接口；P/S/TQ等使节点离开IDLE后
+ * 自动暂停识别，防止把电机自己带动的动作说成人的动作。 */
+static MotionObserver motion_observer;
+static uint8_t observer_enabled;
+static uint8_t observer_node;
+static uint32_t observer_print_tick;
+
+static void HandleObserver(char *args)
+{
+    if (strcmp(args, "OFF") == 0) {
+        observer_enabled = 0U;
+        MotionObserver_Reset(&motion_observer);
+        UART_Print("OBS OFF (NO MOTOR COMMAND SENT)\r\n");
+        return;
+    }
+    uint8_t id;
+    if (ParseNodeId(&args, &id) == 0U) return;
+    if (*args != '\0') {
+        UART_Print("FORMAT: OBS <ID> / OBS OFF\r\n");
+        return;
+    }
+    observer_node = id;
+    observer_enabled = 1U;
+    observer_print_tick = HAL_GetTick();
+    MotionObserver_Reset(&motion_observer);
+    UART_Print("OBS READ ONLY: X <ID>, WAIT IDLE CONFIRMED, Z <ID>; "
+               "THEN MOVE SUPPORTED JOINT BY HAND. NO ASSIST OUTPUT.\r\n");
+}
+
+static void ProcessObserver(void)
+{
+    if (observer_enabled == 0U) return;
+    MotorManager_Status s;
+    const char *reason = NULL;
+    uint32_t now = HAL_GetTick();
+    if (MotorManager_GetStatus(observer_node, &s) != MOTOR_MGR_ACCEPTED)
+        reason = "NO NODE";
+    else if (MotorManager_IsEmergencyStopped()) reason = "ESTOP";
+    else if (!s.online || !s.feedback_valid || !s.feedback_fresh ||
+             (uint32_t)(now - s.feedback_tick) > 300U) reason = "NO FRESH FEEDBACK";
+    else if (s.axis_error != 0U) reason = "AXIS ERROR";
+    else if (!s.zero_valid) reason = "NEEDS Z";
+    else if (s.axis_state != 1U || s.run_requested || s.start_pending ||
+             s.stop_pending || s.stop_failed || s.torque_phase != MOTOR_MGR_TORQUE_NONE)
+        reason = "NEEDS CONFIRMED IDLE";
+    else if (!isfinite(s.angle_deg) || !isfinite(s.output_velocity_deg_s))
+        reason = "INVALID FEEDBACK";
+
+    MotionState previous = motion_observer.state;
+    if (reason != NULL) MotionObserver_Reset(&motion_observer);
+    else MotionObserver_Update(&motion_observer, s.angle_deg,
+                               s.output_velocity_deg_s, s.feedback_tick);
+
+    /* 5Hz足够观察动作，不用每一帧都打印，保留串口和CAN处理时间。
+     * 暂停时降到1Hz；数据恢复后重新积累证据，不沿用断线前的方向。 */
+    uint32_t period = reason != NULL ? 1000U : 200U;
+    if (previous == motion_observer.state &&
+        (uint32_t)(now - observer_print_tick) < period) return;
+    observer_print_tick = now;
+    char text[160];
+    if (reason != NULL)
+        snprintf(text, sizeof(text), "OBS ID=%u PAUSED: %s\r\n",
+                 (unsigned int)observer_node, reason);
+    else
+        snprintf(text, sizeof(text), "OBS ID=%u %s angle=%.2f deg vel=%.2f deg/s OUTPUT=NONE\r\n",
+                 (unsigned int)observer_node, MotionObserver_Name(motion_observer.state),
+                 (double)s.angle_deg, (double)motion_observer.filtered_velocity);
+    UART_Print(text);
+}
+
 /* 支持POS 1 5、P 1、Z 1、X 1等；单字符指令始终控制默认节点8。
  * STATUS 1 / STATUS ALL用于查询，不会使电机运动。
  * BURST <ID> <COUNT>是发送队列诊断，绕过所有状态检查连续发帧，
@@ -1535,11 +1856,41 @@ static void HandleLine(char *line)
     if (*args != '\0') *args++ = '\0';
     while (isspace((unsigned char)*args)) args++;
 
+    if (strcmp(line, "OBS") == 0)
+    {
+        HandleObserver(args);
+        return;
+    }
+
+    /* IMU命令只读：不调用任何电机接口，也不发CAN帧。 */
+    if (strcmp(line, "IMU") == 0)
+    {
+        IMU_Demo_HandleCommand(args);
+        return;
+    }
+
+    /* 位置跟随。命令解析和状态全在ImuFollow里，这里只转发——
+     * 本层继续只做"串口文本"，不往main这条路上堆算法。
+     * 注意PREVIEW/STATUS只读，只有START之后的Process才会发CAN帧。
+     */
+    if (strcmp(line, "FOLLOW") == 0)
+    {
+        ImuFollow_HandleCommand(args);
+        return;
+    }
+
     /* 全部退出闭环：遍历配置表逐台请求停止，不把节点编号写死，
      * 后续增加电机表项后自动覆盖新节点。
      */
     if (strcmp(line, "STOP") == 0 && strcmp(args, "ALL") == 0)
     {
+        /* STOP ALL是操作者的收手动作：先取消跟随，再逐台请求停止。
+         * 反过来的话，跟随会在停止流程推进期间又下发一帧目标，
+         * 那一帧正好落在停止还没确认的窗口里。第一个参数是"外部停止"，
+         * 所以这里不再重复请求停止——下面的循环正在做。
+         */
+        ImuFollow_NotifyExternalStop();
+
         for (uint8_t i = 0U; i < MotorManager_GetNodeCount(); i++)
         {
             uint8_t node_id = MotorManager_GetNodeId(i);
@@ -1565,6 +1916,11 @@ static void HandleLine(char *line)
     if (strcmp(line, "CAN") == 0 && *args == '\0')
     {
         PrintCanDiag();
+        return;
+    }
+    if (strcmp(line, "CANRAW") == 0)
+    {
+        HandleCanRaw(args);
         return;
     }
     /* 主机失联看门狗：只改软件超时，不碰电机状态 */
@@ -1623,6 +1979,9 @@ static void HandleLine(char *line)
 
     if (is_pos)
     {
+        /* 和"+/-/0/P/Z"同一个道理：跟随占用期间不接受别的位置目标 */
+        if (BlockIfFollowing(node_id, "POS") != 0U) return;
+
         char *end;
         errno = 0;
         float angle = strtof(args, &end);
@@ -1707,6 +2066,8 @@ static const char *InitErrorText(MotorConfig_Error error)
         case MOTOR_CONFIG_ERR_DIRECTION: return "DIRECTION NOT +1 OR -1";
         case MOTOR_CONFIG_ERR_ANGLE:     return "ANGLE LIMITS INVALID";
         case MOTOR_CONFIG_ERR_VELOCITY:  return "SPEED LIMIT NOT FINITE POSITIVE";
+        case MOTOR_CONFIG_ERR_NODE_RESERVED:
+            return "NODE ID 0 RESERVED FOR IMU (0x10/0x11)";
         default:                         return "UNKNOWN CONFIG ERROR";
     }
 }
@@ -1791,6 +2152,29 @@ HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can1,
     }
 
     UART_Print("CAN LISTENING\r\n");
+    memset(&can_raw, 0, sizeof(can_raw));
+    MotorManager_SetRxObserver(CaptureCanRaw, NULL);
+    UART_Print("CANRAW = CAN1 3s RX CAPTURE; CANRAW OFF = CANCEL (READ ONLY)\r\n");
+    observer_enabled = 0U;
+    MotionObserver_Reset(&motion_observer);
+
+    /* IMU排在电机管理就绪之后：分流回调注册在管理层的收帧循环上，
+     * 那循环本身要先有节点表和总线句柄。注册失败不影响电机侧。
+     */
+    IMU_Demo_Init();
+
+    /* 跟随层排在IMU之后：它的姿态来源就是IMU演示层的只读快照。
+     * 传入NULL表示用默认参数（增益0.5、偏移±15°、10°/s、20ms/200ms）。
+     *
+     * **Init不会启用跟随。** 这里只是把线接上，没有任何"上电自动开始"的
+     * 路径——真要动电机，必须在串口上显式发FOLLOW START。
+     */
+    ImuFollow_Init(NULL, FollowAttitudeSource, NULL);
+    ImuFollow_SetOutput(FollowOutput);
+
+    UART_Print("OBS <ID> / OBS OFF = READ-ONLY MOTION OBSERVER (IDLE + ZERO REQUIRED)\r\n");
+    UART_Print("IMU STATUS / IMU STREAM ON|OFF = DM-IMU-L1 ON FDCAN1 "
+               "(READ ONLY, NO MOTOR COMMAND)\r\n");
     UART_Print(
     "COMMANDS: S=FORWARD R=REVERSE X=IDLE Z=ZERO P=HOLD "
     "+=10deg -=-10deg 0=ZERO TARGET (DEFAULT ID=8)\r\n");
@@ -1807,6 +2191,10 @@ HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can1,
     UART_Print("  TQ <ID> <N.m> <MS> <A> = PURE TORQUE MODE, NO POSITION LOOP\r\n");
     UART_Print("  TCLEAR <ID> = REVOKE NOW; HOLD IS LOST, SEND P AGAIN\r\n");
     UART_Print("SPEED MODE NEEDS A ZERO FIRST: Z <ID>, THEN S/R <ID>\r\n");
+    UART_Print("FOLLOW (BENCH ONLY, NOT FOR WEARING): PREVIEW/START <ID> "
+               "<PITCH|ROLL> <+1|-1>; STATUS; OFF\r\n");
+    UART_Print("  START NEEDS Z + P + POSITION READY + A LIVE EULER STREAM; "
+               "PREVIEW SENDS NOTHING\r\n");
     UART_Print("POS REPORTS REACHED / NOT REACHED / LEFT TARGET; "
                "SEE STATUS <ID>\r\n");
     UART_Print("NODE OFFLINE/ONLINE+AXIS ERROR REPORTED EVEN WHEN IDLE; "
@@ -1828,6 +2216,11 @@ void MotorTest_Process(void)
      */
     if (BSP_Key_TakePress() != 0U)
     {
+        /* 急停是操作者的最高优先级动作，跟随必须当场让路。
+         * 只转告、不在这里请求停止——下面那句RequestEmergencyStop
+         * 已经会给每台登记停止，跟随自己再发一条只会重复。
+         */
+        ImuFollow_NotifyExternalStop();
         MotorManager_RequestEmergencyStop();
     }
 
@@ -1871,11 +2264,29 @@ void MotorTest_Process(void)
 
     /* 诊断用的发送压力测试：独立于电机状态机，按自己的节奏推进 */
     ProcessBurst();
+    ProcessObserver();
+    IMU_Demo_Process();
+    ProcessCanRaw();
+
+    /* 跟随排在IMU之后：它读的是IMU那一层刚更新过的快照，
+     * 顺序反过来的话它每拍拿到的都是上一轮的数据。
+     * 未启用时这个调用立刻返回，不做任何事。
+     */
+    ImuFollow_Process();
 
     /* 每秒只打印一台，轮流输出，避免节点增加后刷屏。
      * 两节点时每台每2秒显示一次；状态更新仍持续进行。
+     *
+     * OBS、IMU STREAM和FOLLOW在跑时同样让路：几路输出叠在一起就没人看得清，
+     * 而且每行printf都要等串口队列，抢的是CAN收帧的时间。
+     * 让路只停打印，电机状态照常更新。
+     *
+     * FOLLOW用IsEngaged而不是IsActive：PREVIEW一帧都不发，但它每200ms
+     * 打自己的预览行，和这里的轮转STATUS照样会插花。
      */
-    if ((uint32_t)(HAL_GetTick() - print_tick) >= PRINT_PERIOD_MS)
+    if (observer_enabled == 0U && IMU_Demo_IsStreaming() == 0U &&
+        ImuFollow_IsEngaged() == 0U &&
+        (uint32_t)(HAL_GetTick() - print_tick) >= PRINT_PERIOD_MS)
     {
         uint8_t count = MotorManager_GetNodeCount();
 

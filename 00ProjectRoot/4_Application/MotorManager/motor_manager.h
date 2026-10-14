@@ -3,6 +3,7 @@
 
 #include "stm32h7xx_hal.h"
 #include "motor_config.h"
+#include "bsp_can.h" /* 非电机设备的分流回调按板级帧类型交付 */
 
 /* 电机管理模块：持有电机配置表和各节点运行数据，负责在线判断、反馈有效性、
  * 位置/速度启停状态机、CAN反馈收发与按节点分发、运行期异常监测。
@@ -395,6 +396,8 @@ typedef struct
     uint8_t  stop_failed;    /* 1=停止超时未确认，此后只允许重试停止 */
     float    position_rev;   /* 电机轴累计转数 */
     float    velocity_rev_s; /* 电机轴转/秒，这是驱动器反馈回来的实际转速 */
+    float    output_velocity_deg_s; /* 输出轴度/秒，含减速比与配置方向 */
+    uint32_t feedback_tick; /* 最近编码器帧的接收时刻，观察器只处理新样本 */
 
     /* 软件记录的**目标**速度，与上面的velocity_rev_s（实际转速）是两回事：
      * 一个是"让它转多快"，一个是"它正在转多快"，跑没跑到位要看两个的差。
@@ -573,6 +576,44 @@ uint8_t MotorManager_IsReady(void);
  */
 void MotorManager_SetEventCallback(MotorManager_EventCallback callback, void *user);
 
+/* 非电机设备的收帧回调。
+ * 参数是**收到这一帧的那条总线**（0=FDCAN1，1=FDCAN2）和整帧内容；
+ * user是登记时原样存下的指针。回调在主循环里同步执行，
+ * 实现里只做解析和记录，不要在里面printf或长时间等待。
+ */
+typedef void (*MotorManager_FrameCallback)(uint8_t bus_index,
+                                           const BSP_CAN_Frame *frame,
+                                           void *user);
+
+/* 只读旁路观察：在设备分流之前交付已接收的Classic标准数据帧。
+ * 不额外读取FIFO、不吞帧。回调只能复制/计数，不能打印或等待。
+ * 传NULL关闭；重新初始化管理器后需重新登记。 */
+void MotorManager_SetRxObserver(MotorManager_FrameCallback callback, void *user);
+
+/* 把"某条总线上的某个完整标准帧ID"登记成非电机设备的报文。
+ *
+ * 为什么要专门登记而不是让设备自己匹配ID：一个硬件RX FIFO只能有一个读取
+ * 入口。两条总线的FIFO都由ReceiveMotorFrames独占读取，设备驱动若自己去
+ * 调BSP_CAN_Receive，两边就会互相抢帧——每帧只被其中一方拿到，
+ * 表现为电机和IMU都时好时坏。所以由管理层统一读、按总线+ID分流出来。
+ *
+ * **总线和ID必须同时匹配**才算命中：只看ID的话，两条总线上各挂一台
+ * 同ID设备时会把两台的帧混成一路。
+ *
+ * 命中之后这一帧不再进电机解析器，也不计入"未知节点"丢帧统计——
+ * 它本来就不是电机报文，算进丢帧会让CAN诊断显示出一堆不存在的掉线。
+ *
+ * frame_id是完整的11位标准帧ID，不是节点号；高位超过0x7FF的值不会被登记。
+ * bus_index越界、frame_id超范围或callback为NULL时返回HAL_ERROR。
+ * 同一个(总线,ID)重复登记会用新的回调覆盖旧的。
+ * 槽位有限（见实现），满了返回HAL_ERROR。
+ * 同步接口，请在MotorManager_Init成功之后调用。
+ */
+HAL_StatusTypeDef MotorManager_RegisterAuxFrame(uint8_t bus_index,
+                                                uint32_t frame_id,
+                                                MotorManager_FrameCallback callback,
+                                                void *user);
+
 /* ------------------------------------------------------------------
  * 节点查询（只读）
  * ------------------------------------------------------------------ */
@@ -606,6 +647,21 @@ uint8_t MotorManager_TakeHeartbeatActivity(void);
  * 只读，不改变任何状态。 */
 MotorManager_Result MotorManager_GetStatus(uint8_t node_id,
                                            MotorManager_Status *out);
+
+/* 查询单个节点的**固定配置**副本（节点ID、总线、减速比、方向、角度限位、
+ * 速度上限）。out按值拷出，调用方改它不影响管理模块。
+ *
+ * 为什么要有这个接口：角度限位是"上层自己也要用的数"，不只是管理层的
+ * 内部判据。上层若自己再抄一份限位常量，改配置表时两处就会不一致——
+ * 而这类不一致的表现是"上层以为在限位内、管理层判定超限"，最难查。
+ * 拿这里的副本去做限幅，交集就是真的交集。
+ *
+ * 返回MOTOR_MGR_ACCEPTED表示查询成功；MOTOR_MGR_REJECTED_NODE表示节点
+ * 未配置；MOTOR_MGR_REJECTED_ARG表示out为NULL；MOTOR_MGR_REJECTED_NOT_INIT
+ * 表示模块尚未就绪（此时不填out）。只读，不发送CAN帧。
+ */
+MotorManager_Result MotorManager_GetNodeConfig(uint8_t node_id,
+                                               MotorConfig *out);
 
 /* 查询单条总线的诊断副本，bus_index范围0..MOTOR_MANAGER_BUS_COUNT-1。
  * 返回MOTOR_MGR_ACCEPTED表示查询成功；越界或out为NULL返回MOTOR_MGR_REJECTED_ARG。

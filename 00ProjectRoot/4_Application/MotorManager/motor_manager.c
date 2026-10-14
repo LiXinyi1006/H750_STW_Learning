@@ -357,6 +357,29 @@ static uint32_t bus_rx_count[CAN_BUS_COUNT];
 static uint32_t bus_rx_dropped[CAN_BUS_COUNT];
 static uint32_t bus_last_unknown_id[CAN_BUS_COUNT];
 
+/* 非电机设备的分流表（IMU等）。
+ *
+ * 登记项把**总线和完整ID绑在一起**：只按ID匹配的话，两条总线上各挂一台
+ * 同ID设备时，第二台的帧会被喂给第一台的解析器，两路数据互相覆盖。
+ *
+ * 表很小是有意的——目前只有一台IMU。真要多设备时再按需放大，
+ * 不做动态分配：这条路径在主循环里，不该有分配失败这种分支。
+ */
+#define MOTOR_MGR_AUX_MAX 4U
+
+typedef struct
+{
+    uint8_t  used;
+    uint8_t  bus_index;
+    uint32_t frame_id;
+    MotorManager_FrameCallback callback;
+    void    *user;
+} MotorManager_AuxSlot;
+
+static MotorManager_AuxSlot aux_slots[MOTOR_MGR_AUX_MAX];
+static MotorManager_FrameCallback rx_observer;
+static void *rx_observer_user;
+
 /* 收到心跳的标记，由应用层取走用于板载活动指示。
  * 用标记而不是计数器：一个主循环周期内收到多个心跳只提示一次，
  * 指示灯含义不变，也避免回调被高频事件刷屏。
@@ -579,6 +602,14 @@ HAL_StatusTypeDef MotorManager_InitWithConfig(const MotorConfig *configs,
     ClearNodeTable();
     heartbeat_activity = 0U;
 
+    /* 非电机设备的分流表跟着作废：重新初始化会换掉总线句柄，
+     * 留着旧登记项等于往一台可能已经不存在的设备上继续喂帧。
+     * 应用层需要在这之后重新登记。
+     */
+    memset(aux_slots, 0, sizeof(aux_slots));
+    rx_observer = NULL;
+    rx_observer_user = NULL;
+
     /* 正在发的那一组跟着一起作废：重新初始化会换掉整张节点表，
      * 旧的一组存的是旧表里的节点号和按旧零点算出来的目标，
      * 继续发出去就是发到一台已经不在这张表里的电机上。
@@ -682,12 +713,89 @@ void MotorManager_SetEventCallback(MotorManager_EventCallback callback, void *us
     event_user = user;
 }
 
+/* 非电机报文的分流。
+ *
+ * 这是两条总线FIFO唯一的读取入口，所以设备驱动不能自己去调BSP_CAN_Receive：
+ * 抢读会让某一方永远拿不到属于自己的那些帧。管理层统一读出来，
+ * 按"总线+完整ID"再分给登记过的设备。
+ *
+ * 返回1表示这一帧已经被设备接管，调用方应当continue——
+ * 它既不是电机报文，也不该进"未知节点"的丢帧统计（算进去会让CAN诊断
+ * 报出一堆根本不存在的掉线）。
+ */
+static uint8_t DispatchAuxFrame(uint8_t bus, const BSP_CAN_Frame *frame)
+{
+    for (uint8_t i = 0U; i < MOTOR_MGR_AUX_MAX; i++)
+    {
+        const MotorManager_AuxSlot *slot = &aux_slots[i];
+
+        if (slot->used == 0U || slot->bus_index != bus ||
+            slot->frame_id != frame->id)
+        {
+            continue;
+        }
+
+        slot->callback(bus, frame, slot->user);
+        return 1U;
+    }
+
+    return 0U;
+}
+
+HAL_StatusTypeDef MotorManager_RegisterAuxFrame(uint8_t bus_index,
+                                                uint32_t frame_id,
+                                                MotorManager_FrameCallback callback,
+                                                void *user)
+{
+    if (callback == NULL || bus_index >= CAN_BUS_COUNT || frame_id > 0x7FFU)
+    {
+        return HAL_ERROR;
+    }
+
+    /* 同一个(总线,ID)重复登记按"改订阅"处理，不占新槽位 */
+    for (uint8_t i = 0U; i < MOTOR_MGR_AUX_MAX; i++)
+    {
+        MotorManager_AuxSlot *slot = &aux_slots[i];
+
+        if (slot->used != 0U && slot->bus_index == bus_index &&
+            slot->frame_id == frame_id)
+        {
+            slot->callback = callback;
+            slot->user = user;
+            return HAL_OK;
+        }
+    }
+
+    for (uint8_t i = 0U; i < MOTOR_MGR_AUX_MAX; i++)
+    {
+        MotorManager_AuxSlot *slot = &aux_slots[i];
+
+        if (slot->used == 0U)
+        {
+            slot->used = 1U;
+            slot->bus_index = bus_index;
+            slot->frame_id = frame_id;
+            slot->callback = callback;
+            slot->user = user;
+            return HAL_OK;
+        }
+    }
+
+    return HAL_ERROR;
+}
+
 /* CAN ID高位携带节点地址，收到谁的帧就只更新谁的记录。
  * 节点号必须和总线同时匹配，否则另一条总线上的同号节点会污染本机记录。
  * 两条总线都要收：每条每次最多取16帧，及时排空积压，
  * 同时避免单条总线长时间占满主循环。
  * 两条总线的心跳都会置位活动标记，因此指示灯只表示“CAN上有活动”。
  */
+void MotorManager_SetRxObserver(MotorManager_FrameCallback callback, void *user)
+{
+    rx_observer = callback;
+    rx_observer_user = user;
+}
+
 static void ReceiveMotorFrames(void)
 {
     for (uint8_t bus = 0U; bus < CAN_BUS_COUNT; bus++)
@@ -702,6 +810,14 @@ static void ReceiveMotorFrames(void)
             if (status == HAL_BUSY) break;
             if (status != HAL_OK) continue;
             bus_rx_count[bus]++;
+
+            /* 观察副本后照常分流：诊断不会抢走IMU或电机的反馈。 */
+            if (rx_observer != NULL) rx_observer(bus, &frame, rx_observer_user);
+
+            /* 分流排在电机查找之前：登记过的ID属于非电机设备，
+             * 它既不会被电机解析器看到，也不会被算成未知节点。
+             */
+            if (DispatchAuxFrame(bus, &frame) != 0U) continue;
 
             MotorSlot *slot = FindMotor((uint8_t)(frame.id >> 5U), bus);
             if (slot == NULL)
@@ -2143,6 +2259,26 @@ uint8_t MotorManager_TakeHeartbeatActivity(void)
     return activity;
 }
 
+MotorManager_Result MotorManager_GetNodeConfig(uint8_t node_id,
+                                               MotorConfig *out)
+{
+    if (out == NULL) return MOTOR_MGR_REJECTED_ARG;
+
+    /* 与GetStatus同一套语义：未就绪时不填out，让调用方能区分
+     * "没初始化"和"节点号写错"。
+     */
+    if (manager_ready == 0U) return MOTOR_MGR_REJECTED_NOT_INIT;
+
+    MotorSlot *slot = FindMotor(node_id, ANY_BUS_INDEX);
+    if (slot == NULL || slot->cfg == NULL) return MOTOR_MGR_REJECTED_NODE;
+
+    /* 按值拷出。底层那张表是const的，指向它的指针不往外发，
+     * 否则上层就能绕过管理层直接改配置，而"配置表只读"是这一层的约定。
+     */
+    *out = *slot->cfg;
+    return MOTOR_MGR_ACCEPTED;
+}
+
 MotorManager_Result MotorManager_GetStatus(uint8_t node_id,
                                            MotorManager_Status *out)
 {
@@ -2179,6 +2315,9 @@ MotorManager_Result MotorManager_GetStatus(uint8_t node_id,
     /* 原始反馈按驱动器原始含义原样给出，不在这里改符号 */
     out->position_rev = motor->position_rev;
     out->velocity_rev_s = motor->velocity_rev_s;
+    out->output_velocity_deg_s = motor->velocity_rev_s * slot->cfg->direction *
+                                (360.0f / slot->cfg->gear_ratio);
+    out->feedback_tick = motor->feedback_tick;
 
     /* 目标速度与实测速度一起给出来，才看得出"下发的"和"正在跑的"差多少。
      * 两个表示都带上：关节方向的那个给操作者看，电机轴那个对总线报文。

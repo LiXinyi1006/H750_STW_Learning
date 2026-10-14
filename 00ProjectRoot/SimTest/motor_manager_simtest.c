@@ -3,6 +3,8 @@
 #include "bsp_can_sim.h"
 #include "bsp_uart.h"
 #include "stw_motor.h"
+#include "dm_imu.h" /* 非电机报文分流的被测设备层 */
+#include "imu_follow.h" /* 单关节IMU位置跟随：姿态由本文件的假源注入 */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -53,6 +55,24 @@
  *      以及"给多少就发回多少"只在协议真能表示这个数时成立；
  *      0x0E/0x0D是float32不做换算；非有限值整帧不发；
  *      0x0F只填一个字段时整帧不发（那等于把电机限死）
+ *  18. 非电机报文（IMU）的分流：没登记的ID仍走原来的未知节点统计；
+ *      登记后按**总线+完整ID**命中，命中帧不再进电机解析器、也不算未知节点；
+ *      同ID在另一条总线上不命中；IMU帧连推多帧也改不了任何电机状态、
+ *      一帧都不回；电机心跳仍走原解析路径；节点0（与IMU的0x10/0x11撞车）
+ *      被配置校验拒绝；**初始化完成不等于在线**——Init跑过之后既不在线
+ *      也没有任何通道有效，要真的收到符合协议的帧才转在线，超时窗口一过
+ *      又转回离线（但"曾经收到过"这个记录保留）
+ *  19. 单关节IMU位置跟随（姿态由本构建注入，正常固件里接的是真实IMU快照，
+ *      跟随模块本身没有测试开关）：Init只是接线、不是启动；IMU初始姿态
+ *      不为零时START也不产生目标跳变（第一个目标就是电机当前角度）；
+ *      ±20°姿态对应±10°目标（增益0.5）、方向-1时符号相反；偏移上限±15°
+ *      与绝对限位取**交集**（只算偏移上限会到30°、只算绝对限位会到45°，
+ *      两条合起来才锁得住）；单步变化受速率封顶、稳住后收敛到映射值；
+ *      PREVIEW在姿态来回动的时候一帧都不发；欧拉角停住时按**200ms控制
+ *      口径**退出，而500ms的显示口径下那时还算新鲜；发送队列满时不积压、
+ *      基准不前进、恢复后不补发跳变，持续满到超时则退出；X/STOP ALL
+ *      转告后一帧不发、且不重复登记停止；急停取消跟随且跟随不替人解除；
+ *      IMU重连不自动恢复、原电机功能不受影响
  *
  * 用例之间靠"先停下来再开下一条"衔接：每条启动都会占用运行标记，
  * 不先退出闭环的话下一条会被POSITION_MODE或BUSY挡下，
@@ -3222,6 +3242,943 @@ static void TestGroupSend(FDCAN_HandleTypeDef *can1, FDCAN_HandleTypeDef *can2)
     PumpAll(2400U, STW_STATE_IDLE, GROUP_ZERO_REV);
 }
 
+/* ==================================================================
+ * SIM 15: 非电机报文的分流（IMU）
+ *
+ * 覆盖的是"只读代码看不出来"的那几条：一帧非电机报文走完真实的管理模块
+ * 收帧循环之后，到底有没有进电机解析器、有没有被算成未知节点、
+ * 电机状态有没有被动过。设备层的映射公式本身在别处用等价实现核对过，
+ * 这里只验证它确实被接到了这条通路上。
+ * ================================================================== */
+
+#define IMU_TEST_ID 0x11U
+
+static DM_IMU test_imu;
+static uint8_t aux_hits;
+static uint8_t aux_last_bus;
+static uint32_t aux_last_id;
+
+static void OnAuxTestFrame(uint8_t bus_index, const BSP_CAN_Frame *frame,
+                           void *user)
+{
+    (void)user;
+
+    aux_hits++;
+    aux_last_bus = bus_index;
+    aux_last_id = frame->id;
+
+    /* 真设备驱动在应用层做的事就是这一句：把帧转交给设备层解析 */
+    (void)DM_IMU_HandleFrame(&test_imu, bus_index, frame, HAL_GetTick());
+}
+
+/* 一帧类型3（欧拉角）。三个分量特意取成彼此完全不同的极值：
+ *   DATA[2..3] = 0xFFFF -> 俯仰(Pitch) +90°
+ *   DATA[4..5] = 0x0000 -> 偏航(Yaw)  -180°
+ *   DATA[6..7] = 0xFFFF -> 横滚(Roll) +180°
+ * 这三个值在float里都能精确表示，不需要容差。顺序写反的话
+ * （照抄RS485例程的 roll,pitch,yaw）三个断言会同时失败，
+ * 而且俯仰会读出+180——超出它自己的±90映射范围，一眼能看出来。
+ */
+static void PushImuEuler(uint8_t bus_index)
+{
+    uint8_t data[8] = {0};
+
+    data[0] = 3U;
+    data[2] = 0xFFU; data[3] = 0xFFU;
+    data[4] = 0x00U; data[5] = 0x00U;
+    data[6] = 0xFFU; data[7] = 0xFFU;
+
+    if (SimCan_PushRx(bus_index, IMU_TEST_ID, data, 8U) == 0U)
+    {
+        ReportNote("RX QUEUE FULL", "imu frame dropped");
+    }
+}
+
+static void TestImuDispatch(void)
+{
+    TestPrint("\r\n== SIM 18: IMU AUX FRAME DISPATCH ==\r\n");
+
+    /* 排在S14之后：S14换过配置表，而InitWithConfig会把分流表清空，
+     * 登记必须发生在它之后。清队列是因为上一条用例可能还压着帧没取走，
+     * 那些帧会混进下面的rx_dropped差值里。
+     */
+    SimCan_ClearRx();
+    SimCan_ClearLog();
+    aux_hits = 0U;
+
+    MotorManager_BusStatus before;
+    MotorManager_BusStatus after;
+
+    /* ---- S18.1 登记之前：0x11走的仍是原来的"未知节点"那条路 ----
+     * 这条是"没有为接IMU改动既有分流行为"的哨兵。
+     */
+    (void)MotorManager_GetBusStatus(0U, &before);
+    PushImuEuler(0U);
+    MotorManager_Process();
+    (void)MotorManager_GetBusStatus(0U, &after);
+
+    Report("S18.1 unregistered id not dispatched", (long)aux_hits, 0L);
+    Report("S18.2 unregistered counts as unknown",
+           (long)(after.rx_dropped - before.rx_dropped), 1L);
+    Report("S18.3 unknown node index is 0",
+           (long)after.last_unknown_id, 0L);
+
+    /* ---- S18.4 登记参数校验 ---- */
+    DM_IMU_Init(&test_imu, 0U, IMU_TEST_ID);
+
+    Report("S18.4 register aux frame",
+           MotorManager_RegisterAuxFrame(0U, IMU_TEST_ID, OnAuxTestFrame, NULL),
+           HAL_OK);
+    Report("S18.5 illegal bus rejected",
+           MotorManager_RegisterAuxFrame(2U, IMU_TEST_ID, OnAuxTestFrame, NULL),
+           HAL_ERROR);
+    Report("S18.6 null callback rejected",
+           MotorManager_RegisterAuxFrame(0U, IMU_TEST_ID, NULL, NULL),
+           HAL_ERROR);
+    Report("S18.7 out-of-range id rejected",
+           MotorManager_RegisterAuxFrame(0U, 0x800U, OnAuxTestFrame, NULL),
+           HAL_ERROR);
+
+    /* ---- S18.8 登记之后：命中分流，且不再算未知节点 ---- */
+    (void)MotorManager_GetBusStatus(0U, &before);
+    PushImuEuler(0U);
+    MotorManager_Process();
+    (void)MotorManager_GetBusStatus(0U, &after);
+
+    Report("S18.8 dispatched to aux handler", (long)aux_hits, 1L);
+    Report("S18.9 bus index delivered", (long)aux_last_bus, 0L);
+    Report("S18.10 full frame id delivered", (long)aux_last_id, (long)IMU_TEST_ID);
+    Report("S18.11 not counted as unknown",
+           (long)(after.rx_dropped - before.rx_dropped), 0L);
+    /* 仍然算进rx_count：帧真的到过，只是被别的设备拿走了 */
+    Report("S18.12 still counted in rx_count",
+           (long)(after.rx_count - before.rx_count), 1L);
+
+    /* ---- S18.13 设备层确实收到了这帧并解对了 ---- */
+    Report("S18.13 euler channel received",
+           test_imu.ch[DM_IMU_CH_EULER].received, 1);
+    ReportFloat("S18.14 pitch from DATA[2..3]",
+                test_imu.data.euler_deg[DM_IMU_PITCH], 90.0f);
+    ReportFloat("S18.15 yaw from DATA[4..5]",
+                test_imu.data.euler_deg[DM_IMU_YAW], -180.0f);
+    ReportFloat("S18.16 roll from DATA[6..7]",
+                test_imu.data.euler_deg[DM_IMU_ROLL], 180.0f);
+    /* 一个通道的帧不能顺手把别的通道标成已收到 */
+    Report("S18.17 accel still never received",
+           test_imu.ch[DM_IMU_CH_ACCEL].received, 0);
+    Report("S18.18 gyro still never received",
+           test_imu.ch[DM_IMU_CH_GYRO].received, 0);
+
+    /* ---- S18.19 同一个ID在另一条总线上不命中 ----
+     * 只看ID的分流会在这里把两条总线的数据混成一路。
+     */
+    uint8_t hits_before = aux_hits;
+
+    (void)MotorManager_GetBusStatus(1U, &before);
+    PushImuEuler(1U);
+    MotorManager_Process();
+    (void)MotorManager_GetBusStatus(1U, &after);
+
+    Report("S18.19 other bus not dispatched",
+           (long)(aux_hits - hits_before), 0L);
+    Report("S18.20 other bus counts as unknown",
+           (long)(after.rx_dropped - before.rx_dropped), 1L);
+
+    /* ---- S18.21 IMU帧不改变任何电机状态 ----
+     * 节点1是S14那张八节点表里的一台（在FDCAN1上）。
+     * 连推20帧：一次Process最多取16帧/总线，剩下的下一轮再说，
+     * 这里要的是"多帧也不会漏进电机侧"。
+     */
+    MotorManager_Status s_before;
+    MotorManager_Status s_after;
+
+    Report("S18.21 node 1 readable",
+           MotorManager_GetStatus(1U, &s_before), MOTOR_MGR_ACCEPTED);
+
+    for (uint8_t i = 0U; i < 20U; i++) PushImuEuler(0U);
+    MotorManager_Process();
+
+    Report("S18.22 node 1 still readable",
+           MotorManager_GetStatus(1U, &s_after), MOTOR_MGR_ACCEPTED);
+
+    Report("S18.23 online unchanged", s_after.online, s_before.online);
+    Report("S18.24 axis_state unchanged", s_after.axis_state, s_before.axis_state);
+    Report("S18.25 axis_error unchanged",
+           (long)s_after.axis_error, (long)s_before.axis_error);
+    Report("S18.26 run_requested unchanged",
+           s_after.run_requested, s_before.run_requested);
+    Report("S18.27 feedback_tick unchanged",
+           (long)s_after.feedback_tick, (long)s_before.feedback_tick);
+    ReportFloat("S18.28 position unchanged",
+                s_after.position_rev, s_before.position_rev);
+    ReportFloat("S18.29 velocity unchanged",
+                s_after.velocity_rev_s, s_before.velocity_rev_s);
+    /* 只读：一帧都没有回出去 */
+    Report("S18.30 no frame was sent", (long)SimCan_TxAcceptedCount(), 0L);
+
+    /* ---- S18.31 电机报文仍走原解析路径 ----
+     * 用一个别处不会出现的错误码做标记：能读到它，说明这帧确实
+     * 穿过了注册了分流器的收帧循环、进了电机解析器。
+     */
+    uint32_t marker = 0x00ABCDEFU;
+    uint8_t hb[8] = {0};
+    memcpy(hb, &marker, sizeof(marker));
+    hb[4] = STW_STATE_IDLE;
+
+    /* 重新取一次基线：上面那20帧IMU报文也会让计数往上走，
+     * 沿用S18.19的旧基线的话，这一条断的就不是"心跳有没有被分流走"了。
+     */
+    hits_before = aux_hits;
+
+    if (SimCan_PushRx(0U, ((uint32_t)1U << 5U) | STW_CMD_HEARTBEAT, hb, 8U) == 0U)
+    {
+        ReportNote("RX QUEUE FULL", "motor heartbeat dropped");
+    }
+    MotorManager_Process();
+
+    Report("S18.31 motor heartbeat still parsed",
+           MotorManager_GetStatus(1U, &s_after), MOTOR_MGR_ACCEPTED);
+    Report("S18.32 axis_error came from motor frame",
+           (long)s_after.axis_error, (long)marker);
+    Report("S18.33 node is online", s_after.online, 1);
+    /* 分流器没把这帧的电机关联吃掉 */
+    Report("S18.34 aux handler did not see it",
+           (long)(aux_hits - hits_before), 0L);
+
+    /* ---- S18.35 配置校验拒绝与IMU冲突的节点0 ----
+     * 电机ID编码是 (节点号<<5)|命令，节点0的0x11正好是IMU的主机ID。
+     */
+    MotorConfig bad_cfg[1];
+    memcpy(&bad_cfg[0], &group_config[0], sizeof(bad_cfg[0]));
+    bad_cfg[0].node_id = 0U;
+
+    uint8_t bad_index = 0U;
+    Report("S18.35 node 0 rejected by validation",
+           MotorConfig_Validate(bad_cfg, 1U, &bad_index),
+           MOTOR_CONFIG_ERR_NODE_RESERVED);
+    Report("S18.36 rejected index reported", (long)bad_index, 0L);
+
+    /* ---- S18.37 IMU缺席不影响电机侧就绪 ----
+     * 这条用例从头到尾没有真正接上IMU，管理模块应当一直是就绪的。
+     */
+    Report("S18.37 manager still ready", MotorManager_IsReady(), 1);
+    Report("S18.38 eight nodes still bound",
+           MotorManager_GetNodeCount(), GROUP_TEST_NODES);
+
+    /* ---- S18.39 初始化完成 ≠ 在线 ----
+     * 单开一个实例来验：DM_IMU_Init只做本地准备，一次总线访问都没有，
+     * 所以"跑过Init"绝不能被当成在线证据。
+     * 这里用固定时戳而不是HAL_GetTick()，免得断言成立与否取决于用例跑了多久。
+     */
+    DM_IMU fresh_imu;
+    const uint32_t t0 = 10000U;
+
+    DM_IMU_Init(&fresh_imu, 0U, IMU_TEST_ID);
+
+    Report("S18.39 init does not make it online",
+           DM_IMU_IsOnline(&fresh_imu, t0), 0);
+    Report("S18.40 init does not count as received",
+           DM_IMU_HasEverReceived(&fresh_imu), 0);
+    Report("S18.41 init leaves every channel invalid",
+           (long)(fresh_imu.ch[DM_IMU_CH_ACCEL].valid +
+                  fresh_imu.ch[DM_IMU_CH_GYRO].valid +
+                  fresh_imu.ch[DM_IMU_CH_EULER].valid), 0L);
+    /* 从没收到过时年龄是"未知"而不是某个数：报0会被读成"刚刚收到" */
+    Report("S18.42 age unknown before first frame",
+           (long)DM_IMU_AgeMs(&fresh_imu, DM_IMU_CH_EULER, t0), (long)UINT32_MAX);
+
+    /* ---- S18.43 只有收到符合协议的帧才转在线 ----
+     * 先推一帧"不是给它的"，确认这不足以置位；再推一帧合法欧拉角。
+     */
+    BSP_CAN_Frame f;
+    memset(&f, 0, sizeof(f));
+    f.id = 0x21U;
+    f.length = 8U;
+    f.data[0] = 3U;
+    (void)DM_IMU_HandleFrame(&fresh_imu, 0U, &f, t0);
+
+    Report("S18.43 foreign frame does not bring it online",
+           DM_IMU_IsOnline(&fresh_imu, t0), 0);
+
+    f.id = IMU_TEST_ID;
+    f.data[2] = 0xFFU; f.data[3] = 0xFFU;
+    f.data[4] = 0x00U; f.data[5] = 0x00U;
+    f.data[6] = 0xFFU; f.data[7] = 0xFFU;
+    (void)DM_IMU_HandleFrame(&fresh_imu, 0U, &f, t0);
+
+    Report("S18.44 valid frame brings it online",
+           DM_IMU_IsOnline(&fresh_imu, t0), 1);
+    /* 这一帧只带姿态，所以只有姿态这一类算新鲜 */
+    Report("S18.45 online only for the channel that arrived",
+           (long)DM_IMU_IsFresh(&fresh_imu, DM_IMU_CH_GYRO, t0), 0L);
+    /* "在线"是会失效的状态，不是一次性的置位：窗口一过就转回离线 */
+    Report("S18.46 offline again after the stale window",
+           DM_IMU_IsOnline(&fresh_imu, t0 + DM_IMU_STALE_MS + 1U), 0);
+    Report("S18.47 but remembers having received",
+           DM_IMU_HasEverReceived(&fresh_imu), 1);
+}
+
+/* ------------------------------------------------------------------
+ * 用例19：单关节IMU位置跟随
+ *
+ * 姿态是**注入**的，不是真IMU。这就是"模拟输入只进测试构建"的落点：
+ * imu_follow.c不认识DM_IMU，姿态从外面给——固件里给的是IMU演示层的
+ * 只读快照，这里给的是下面这几个变量。
+ *
+ * 跟随模块里没有一个测试开关，也没有#if，测试跑的和固件跑的是
+ * 同一份代码，不存在"测试专用分支"掩盖行为差异的可能。
+ *
+ * 时间全部用真实HAL_GetTick：200ms/300ms/500ms这些窗口是墙钟时间，
+ * 只有真的等够才说明它会过期，伪造时钟只会证明伪造得对。
+ * ------------------------------------------------------------------ */
+
+static uint8_t  fake_attached = 1U;   /* 0=姿态源整个拔掉 */
+static uint8_t  fake_received = 1U;
+static uint8_t  fake_streaming;       /* 1=欧拉角帧持续在来 */
+static uint32_t fake_last_tick;
+static uint32_t fake_seq;
+static uint32_t fake_frames;
+static float    fake_pitch;
+static float    fake_roll;
+static float    fake_yaw;
+
+/* 被测节点当前的位置（电机轴转数）。方向-1、减速比8、零点在1.0转处时，
+ * 关节角度 = -(pos - 1.0) × 45。跟着用例改的就是它。
+ */
+static float follow_pos = 1.0f;
+
+static uint8_t FakeAttitude(ImuFollow_Attitude *out, void *user)
+{
+    (void)user;
+
+    if (fake_attached == 0U) return 0U;   /* 提供方自己报"拿不到" */
+
+    memset(out, 0, sizeof(*out));
+    out->attached = 1U;
+    out->received = fake_received;
+    out->age_ms   = (fake_received != 0U)
+                        ? (uint32_t)(HAL_GetTick() - fake_last_tick)
+                        : UINT32_MAX;
+    /* **这是显示口径（500ms），不是控制口径（200ms）。**
+     * 两个数服务两件事，这一点正是S19.39那一条要证的：
+     * 显示还算新鲜的时候，控制那侧已经该退出了。
+     */
+    out->fresh = (out->age_ms <= DM_IMU_STALE_MS) ? 1U : 0U;
+    out->seq    = fake_seq;
+    out->frames = fake_frames;
+    out->pitch_deg = fake_pitch;
+    out->roll_deg  = fake_roll;
+    out->yaw_deg   = fake_yaw;
+    return 1U;
+}
+
+/* 来一帧新的欧拉角：序号和累计帧数都往前走，
+ * 和DM_IMU真的收到一帧时做的事一样。
+ */
+static void FakeFrame(void)
+{
+    fake_last_tick = HAL_GetTick();
+    fake_seq++;
+    fake_frames++;
+}
+
+static void FakeReset(void)
+{
+    fake_attached = 1U;
+    fake_received = 1U;
+    fake_streaming = 0U;
+    fake_last_tick = HAL_GetTick();
+    fake_seq = 0U;
+    fake_frames = 0U;
+    fake_pitch = 0.0f;
+    fake_roll = 0.0f;
+    fake_yaw = 0.0f;
+}
+
+/* 走真实的命令解析，不走任何内部捷径：
+ * 明天在串口上敲的就是这几个字符串，测的也该是它们。
+ */
+static void FollowCmd(const char *text)
+{
+    char buf[48];
+
+    snprintf(buf, sizeof(buf), "%s", text);
+    ImuFollow_HandleCommand(buf);
+}
+
+static void FollowStatus(ImuFollow_Status *st)
+{
+    memset(st, 0, sizeof(*st));
+    ImuFollow_GetStatus(st);
+}
+
+/* 推进跟随层和电机层。
+ *
+ * 每10ms注入一帧假欧拉角，和上位机里配的上报周期（10ms）对齐。
+ * **不注入的话200ms一到跟随就会因为EULER STALE退出**，
+ * 那就测不到本条用例真正想测的东西了。
+ *
+ * 心跳固定喂CLOSED_LOOP：这些用例的前提是"电机已经在位置保持里"。
+ */
+static void PumpFollow(uint32_t ms)
+{
+    uint32_t begin = HAL_GetTick();
+    uint32_t next_frame = begin;
+
+    while ((uint32_t)(HAL_GetTick() - begin) < ms)
+    {
+        if (fake_streaming != 0U && (int32_t)(HAL_GetTick() - next_frame) >= 0)
+        {
+            FakeFrame();
+            next_frame = HAL_GetTick() + 10U;
+        }
+
+        InjectHeartbeat(TEST_NODE_ID, STW_STATE_CLOSED_LOOP);
+        InjectEncoder(TEST_NODE_ID, follow_pos, 0.0f);
+        MotorManager_Process();
+        ImuFollow_Process();
+        HAL_Delay(1U);
+    }
+}
+
+/* 在ms毫秒内把姿态线性推到target。
+ *
+ * **不能直接赋值**：跟随自己有一条"单个控制周期内跳变不超过30°"的判据，
+ * 一步跨过去会被判成异常跳变然后退出——那是另一条用例要测的东西，
+ * 在这里撞上就变成"用错误的原因测出了想要的结果"。
+ *
+ * 收尾那一下把值钉死在target上，不让累加的浮点误差留在里面：
+ * 后面有几步贴着工作范围（±60°）用，多出来的几个ulp会让范围判据
+ * 时真时假。
+ */
+static void FakeRamp(float target, uint32_t ms)
+{
+    float delta = target - fake_pitch;
+    uint32_t step_ms = 10U;
+    uint32_t count = (ms + step_ms - 1U) / step_ms;
+    float per;
+
+    if (count == 0U) count = 1U;
+    per = delta / (float)count;
+
+    /* 单步压到5°以内：一个控制周期（20ms）走10°，离30°的阈值很远 */
+    while (fabsf(per) > 5.0f && count < 4000U)
+    {
+        count *= 2U;
+        per = delta / (float)count;
+    }
+
+    for (uint32_t i = 0U; i < count; i++)
+    {
+        fake_pitch += per;
+        PumpFollow(step_ms);
+    }
+
+    fake_pitch = target;
+}
+
+/* 一直推进到跟随真的入队了一帧（sent_frames变了）就停。
+ * 用来量"第一个目标走了多大一步"——只有停在第一帧上才量得准限速。
+ */
+static uint32_t PumpFollowUntilSent(uint32_t sent_before, uint32_t max_ms)
+{
+    uint32_t begin = HAL_GetTick();
+
+    while ((uint32_t)(HAL_GetTick() - begin) < max_ms)
+    {
+        ImuFollow_Status st;
+
+        FollowStatus(&st);
+        if (st.sent_frames != sent_before) return (uint32_t)(HAL_GetTick() - begin);
+
+        PumpFollow(2U);
+    }
+
+    return (uint32_t)(HAL_GetTick() - begin);
+}
+
+/* 把节点重新带回"位置保持中"。
+ *
+ * 每条异常退出都会给受控节点登记停止，不走完的话下一条START会被
+ * STOP NOT CONFIRMED挡住、或者被NEEDS_P挡住——那测到的就不是START本身。
+ *
+ * 停止确认要两件事：队列排空（模拟层默认就是空的）和一条**比停止命令
+ * 更新**的、处于IDLE的心跳。所以这里先喂IDLE，等确认；再Z、再P。
+ */
+static uint8_t ReHoldNode(void)
+{
+    ClearEvents();
+    saw_idle_confirmed = 0U;
+    saw_position_ready = 0U;
+
+    /* 停在FAILED上的停止任务只能靠"再登记一次"脱身，光推进推不动它 */
+    (void)MotorManager_RequestStop(TEST_NODE_ID);
+
+    uint32_t begin = HAL_GetTick();
+
+    while (saw_idle_confirmed == 0U &&
+           (uint32_t)(HAL_GetTick() - begin) < STOP_TIMEOUT_MAX)
+    {
+        InjectHeartbeat(TEST_NODE_ID, STW_STATE_IDLE);
+        InjectEncoder(TEST_NODE_ID, follow_pos, 0.0f);
+        MotorManager_Process();
+        HAL_Delay(1U);
+    }
+
+    Pump(60U, STW_STATE_IDLE, follow_pos);
+
+    if (MotorManager_SetZero(TEST_NODE_ID) != MOTOR_MGR_ACCEPTED) return 0U;
+    if (MotorManager_StartPosition(TEST_NODE_ID) != MOTOR_MGR_ACCEPTED) return 0U;
+
+    (void)PumpUntil(&saw_position_ready, follow_pos);
+
+    return saw_position_ready;
+}
+
+/* 关掉跟随、把姿态摆到指定值、再重新START，并度过武装窗口。
+ *
+ * "OFF"这条路径**不请求停止**：操作者只是不跟了，电机该继续待在
+ * 位置保持里。所以重新START之前不用重做Z/P，这也是现场最省事的用法。
+ */
+static uint8_t RestartFollow(const char *dir_text)
+{
+    ImuFollow_Status st;
+    char cmd[48];
+
+    FollowCmd("OFF");
+
+    /* 参考姿态取当前值，所以先把姿态摆好再START */
+    PumpFollow(120U);
+
+    snprintf(cmd, sizeof(cmd), "START 8 PITCH %s", dir_text);
+    FollowCmd(cmd);
+
+    /* 武装窗口300ms + 至少2个新帧 */
+    PumpFollow(500U);
+
+    FollowStatus(&st);
+    return (st.state == (uint8_t)IMU_FOLLOW_ACTIVE) ? 1U : 0U;
+}
+
+static void TestImuFollow(FDCAN_HandleTypeDef *can1, FDCAN_HandleTypeDef *can2)
+{
+    ImuFollow_Status st;
+
+    TestPrint("\r\n== SIM 19: SINGLE-JOINT IMU POSITION FOLLOW ==\r\n");
+
+    /* 本用例自己重配一次单节点配置表：S14把它换成了八节点，
+     * 而下面每一步都依赖"节点8、方向-1、限位±45°"这套已知前提。
+     * 换表同时会清空分流表，S18的登记就此结束——本用例不需要真IMU。
+     */
+    (void)MotorManager_InitWithConfig(sim_config, 1U, can1, can2);
+
+    /* 停止流程要等"发送队列排空"。模拟层默认认为帧发出即离开队列，
+     * 显式置一次，免得前面某条用例留下的状态影响这里。 */
+    SimCan_SetTxQueueDrained(TEST_BUS_INDEX, 1U);
+
+    /* 上位机输出关掉：每拍打印会拖慢主循环，而这里要精确计时。
+     * **这不是"测试专用输出"**——sink为空时模块只是不打印，行为完全一样。 */
+    ImuFollow_SetOutput(NULL);
+
+    FakeReset();
+    follow_pos = 1.0f;
+
+    /* ---- 前置：零点、位置保持 ---- */
+    Pump(60U, STW_STATE_IDLE, follow_pos);
+    Report("S19.1 SetZero accepted",
+           MotorManager_SetZero(TEST_NODE_ID), MOTOR_MGR_ACCEPTED);
+    /* **先清事件标记再启动**：这个标记是上一条用例留下的1，不清的话
+     * PumpUntil会立刻返回、根本不推进，S19.3就变成"用上一轮的证据
+     * 通过这一轮的检查"——而且后面每一条都建在"已经在闭环里"这个前提上。
+     */
+    ClearEvents();
+    saw_position_ready = 0U;
+
+    Report("S19.2 StartPosition accepted",
+           MotorManager_StartPosition(TEST_NODE_ID), MOTOR_MGR_ACCEPTED);
+    (void)PumpUntil(&saw_position_ready, follow_pos);
+    Report("S19.3 position hold ready", saw_position_ready, 1);
+
+    /* 姿态源接上。**Init只是接线，不是启动**：没有任何"上电自动跟随"的路径。 */
+    SimCan_ClearLog();
+    ImuFollow_Init(NULL, FakeAttitude, NULL);
+    ImuFollow_SetOutput(NULL);
+
+    Report("S19.4 init does not start following", ImuFollow_IsActive(), 0);
+    Report("S19.5 init controls no node",
+           (long)ImuFollow_ControlledNode(), 255L);
+    Report("S19.6 init sends nothing",
+           (long)SimCan_TxAcceptedCount(), 0L);
+
+    /* ---- S19.7 初始姿态不为零，START仍不产生目标跳变 ----
+     * 先把IMU摆到-37.5°这个明显不为零的姿态。如果实现是拿IMU的
+     * **绝对角度**当电机目标，启动瞬间就会算出一个-37.5°的目标；
+     * 正确实现只认"相对启动姿态的变化"，所以第一个目标必然是
+     * 电机当前角度（0°）。
+     */
+    fake_pitch = -37.5f;
+    fake_streaming = 1U;
+    PumpFollow(150U);   /* 攒够start_min_frames=10帧 */
+
+    Report("S19.7 euler stream accumulated",
+           (long)(fake_frames >= 10U), 1L);
+
+    SimCan_ClearLog();
+    FollowCmd("START 8 PITCH 1");
+    FollowStatus(&st);
+    Report("S19.8 START accepted", st.state, IMU_FOLLOW_ACTIVE);
+
+    /* 武装窗口：这段时间里一帧目标都不许发 */
+    PumpFollow(500U);
+    FollowStatus(&st);
+    Report("S19.9 still active after arming", st.state, IMU_FOLLOW_ACTIVE);
+    ReportFloat("S19.10 IMU reference captured", st.imu_ref_deg, -37.5f);
+    ReportFloat("S19.11 motor reference is the angle now",
+                st.motor_ref_deg, 0.0f);
+    ReportFloat("S19.12 target starts at the motor angle",
+                st.last_sent_deg, 0.0f);
+    Report("S19.13 no jump: not one frame during arming",
+           (long)(SimCan_SentCommand(STW_CMD_SET_POSITION) == 0U), 1L);
+
+    /* ---- S19.14 阶跃+20°：先量限速，再等它收敛到+10° ----
+     * 限速的硬上界是"速率 × 单步封顶时间" = 10°/s × 60ms = 0.6°，
+     * 不管这一个控制周期实际隔了多久。
+     */
+    {
+        float before = st.last_sent_deg;
+        uint32_t sent_before = st.sent_frames;
+
+        fake_pitch = -37.5f + 20.0f;   /* 相对变化 +20° */
+        (void)PumpFollowUntilSent(sent_before, 200U);
+
+        FollowStatus(&st);
+        Report("S19.14 a target was enqueued",
+               (long)(st.sent_frames > sent_before), 1L);
+        Report("S19.15 first step capped by the rate",
+               (long)(fabsf(st.last_sent_deg - before) <= 0.6f), 1L);
+        Report("S19.16 and it did move",
+               (long)(fabsf(st.last_sent_deg - before) > 0.0f), 1L);
+    }
+
+    /* 稳住让限速走完：10° ÷ 10°/s = 1秒 */
+    PumpFollow(1400U);
+    FollowStatus(&st);
+    ReportFloat("S19.17 +20deg IMU -> +10deg motor",
+                st.last_sent_deg, 10.0f);
+
+    /* ---- S19.18 负向：-20° → -10° （重新START） ---- */
+    fake_pitch = 0.0f;
+    Report("S19.18 restart ok", RestartFollow("1"), 1);
+    FollowStatus(&st);
+    ReportFloat("S19.19 restart does not jump",
+                st.last_sent_deg, 0.0f);
+
+    fake_pitch = -20.0f;
+    PumpFollow(1400U);
+    FollowStatus(&st);
+    ReportFloat("S19.20 -20deg IMU -> -10deg motor",
+                st.last_sent_deg, -10.0f);
+
+    /* ---- S19.21 方向-1 ---- */
+    fake_pitch = 0.0f;
+    Report("S19.21 restart with dir -1", RestartFollow("-1"), 1);
+    FollowStatus(&st);
+    Report("S19.22 direction recorded", (long)st.direction, -1L);
+
+    fake_pitch = 20.0f;
+    PumpFollow(1400U);
+    FollowStatus(&st);
+    ReportFloat("S19.23 dir -1: +20deg IMU -> -10deg",
+                st.last_sent_deg, -10.0f);
+
+    /* ---- S19.24 相对偏移上限±15° ----
+     * 裸目标 = 0 + 0.5 × 60 = +30°，必须被压到+15°。
+     * 绝对限位是±45°，所以这里压到15°只可能是偏移上限起了作用。
+     */
+    fake_pitch = 0.0f;
+    Report("S19.24 restart for the offset limit", RestartFollow("1"), 1);
+
+    /* 停在58°不是60°：工作范围判据是|pitch|>60°，贴着边界用的话
+     * 姿态累加里的几个浮点误差就能让它时真时假。 */
+    FakeRamp(58.0f, 800U);
+    PumpFollow(1500U);
+    FollowStatus(&st);
+    ReportFloat("S19.25 offset limit clamps at +15",
+                st.last_sent_deg, 15.0f);
+
+    /* ---- S19.26 绝对限位同时生效（取交集）----
+     * 把电机挪到+40°再跟：偏移窗口是[25,55]，绝对限位是[-45,45]，
+     * 交集是[25,45]，所以裸目标70°要停在45°。
+     * 和S19.25合起来才是"交集"：只用偏移上限这里会到55，
+     * 只用绝对限位S19.25那里会到30。
+     */
+    FollowCmd("OFF");
+    follow_pos = 1.0f - 40.0f / 45.0f;   /* 方向-1、减速比8 → 角度+40° */
+    fake_pitch = 0.0f;
+    PumpFollow(120U);
+
+    FollowCmd("START 8 PITCH 1");
+    PumpFollow(500U);
+    FollowStatus(&st);
+    ReportFloat("S19.26 motor reference is +40", st.motor_ref_deg, 40.0f);
+
+    FakeRamp(58.0f, 800U);
+    PumpFollow(1200U);
+    FollowStatus(&st);
+    ReportFloat("S19.27 abs limit still cuts at +45",
+                st.last_sent_deg, 45.0f);
+
+    /* ---- S19.28 PREVIEW 一帧都不发 ---- */
+    FollowCmd("OFF");
+    fake_pitch = 0.0f;
+    PumpFollow(120U);
+    FollowCmd("PREVIEW 8 PITCH 1");
+    FollowStatus(&st);
+    Report("S19.28 preview state",
+           (long)st.state, (long)IMU_FOLLOW_PREVIEW);
+    Report("S19.29 preview is not active", ImuFollow_IsActive(), 0);
+
+    /* 让姿态来回动，看它会不会手滑发一帧出去 */
+    {
+        SimCan_ClearLog();
+        int step;
+
+        for (step = 0; step < 10; step++)
+        {
+            fake_pitch = -30.0f + 6.0f * (float)step;
+            PumpFollow(60U);
+        }
+
+        Report("S19.30 preview never sends a frame",
+               (long)SimCan_SentCommand(STW_CMD_SET_POSITION), 0L);
+        FollowStatus(&st);
+        Report("S19.31 preview ends with a target shown",
+               (long)(st.target_calc_deg != st.motor_ref_deg), 1L);
+    }
+    FollowCmd("OFF");
+
+    /* ---- S19.32 只有加速度在更新、欧拉角中断 → 仍然退出 ----
+     * 假姿态层在这里扮演的就是"整机还在线、姿态那一类停了"：
+     * 500ms的**显示**口径下它还算新鲜，200ms的**控制**口径下已经该退出。
+     * 这一条同时锁住"不能只看IMU整体ONLINE"那件事。
+     */
+    Report("S19.32 restart before the stall", RestartFollow("1"), 1);
+
+    fake_streaming = 0U;
+    PumpFollow(260U);
+    FollowStatus(&st);
+    Report("S19.33 stale euler exits follow",
+           (long)st.exit_reason, (long)IMU_FOLLOW_EXIT_EULER_STALE);
+    Report("S19.34 age at exit passed 200ms",
+           (long)(st.imu_age_ms >= 200U), 1L);
+    Report("S19.35 display caliber was still fresh",
+           (long)(st.imu_age_ms < DM_IMU_STALE_MS), 1L);
+    Report("S19.36 exit requested a stop", st.stop_requested, 1);
+    Report("S19.37 no longer active", ImuFollow_IsActive(), 0);
+
+    /* ---- S19.38 IMU重连不自动恢复 ---- */
+    SimCan_ClearLog();
+    fake_streaming = 1U;
+    PumpFollow(500U);
+    FollowStatus(&st);
+    Report("S19.38 reconnect does not resume", ImuFollow_IsActive(), 0);
+    Report("S19.39 still faulted", st.state, IMU_FOLLOW_FAULT);
+    Report("S19.40 not one frame after reconnect",
+           (long)SimCan_SentCommand(STW_CMD_SET_POSITION), 0L);
+
+    FollowCmd("OFF");
+    FollowStatus(&st);
+    Report("S19.41 OFF clears the latch", st.state, IMU_FOLLOW_IDLE);
+    Report("S19.42 and clears the reason",
+           (long)st.exit_reason, (long)IMU_FOLLOW_EXIT_NONE);
+    Report("S19.43 OFF releases the node",
+           (long)ImuFollow_ControlledNode(), 255L);
+
+    /* ---- S19.44 发送队列满：不积压、不补发、恢复后不跳变 ---- */
+    Report("S19.44 re-hold before the busy test", ReHoldNode(), 1);
+    fake_pitch = 0.0f;
+    Report("S19.45 restart for the busy test", RestartFollow("1"), 1);
+
+    {
+        float settled;
+        uint32_t sent_before;
+
+        /* 先让姿态真的动起来、目标在追，再从这一刻起把发送压住。
+         * 不先动起来的话"目标一直在追"这个前提就不成立，
+         * 测到的可能是"根本没东西可发"而不是"发不出去"。
+         */
+        FakeRamp(58.0f, 600U);
+
+        FollowStatus(&st);
+        settled = st.last_sent_deg;
+
+        /* 队列满：从这里开始每一帧都发不出去 */
+        SimCan_SetSendResult(TEST_BUS_INDEX, HAL_BUSY);
+        sent_before = st.sent_frames;
+
+        PumpFollow(300U);
+        FollowStatus(&st);
+        Report("S19.46 busy frames counted",
+               (long)(st.busy_frames > 0U), 1L);
+        Report("S19.47 nothing enqueued while busy",
+               (long)st.sent_frames, (long)sent_before);
+        ReportFloat("S19.48 rate base did not advance",
+                    st.last_sent_deg, settled);
+        Report("S19.49 not exited yet (300ms < 500ms)",
+               st.state, IMU_FOLLOW_ACTIVE);
+
+        /* 队列恢复：下一帧只能是"从上次真正入队的值往前走一步"。
+         * 补发这几拍攒下的角度会一步跳出去，那正是要防的。
+         */
+        SimCan_SetSendResult(TEST_BUS_INDEX, HAL_OK);
+        (void)PumpFollowUntilSent(sent_before, 200U);
+        FollowStatus(&st);
+        Report("S19.50 resumed after the queue freed",
+               (long)(st.sent_frames > sent_before), 1L);
+        Report("S19.51 no jump on recovery",
+               (long)(fabsf(st.last_sent_deg - settled) <= 0.6f), 1L);
+
+        /* 一直发不出去 → 按明确超时退出，不无限重试 */
+        SimCan_SetSendResult(TEST_BUS_INDEX, HAL_BUSY);
+        PumpFollow(700U);
+        FollowStatus(&st);
+        Report("S19.52 continuous busy exits on timeout",
+               (long)st.exit_reason, (long)IMU_FOLLOW_EXIT_TX_TIMEOUT);
+        Report("S19.53 timeout also requested a stop",
+               st.stop_requested, 1);
+        SimCan_SetSendResult(TEST_BUS_INDEX, HAL_OK);
+    }
+
+    /* ---- S19.54 X / STOP ALL 之后不再发目标 ----
+     * 应用层的顺序是"先转告跟随、再照常请求停止"，这里测的就是那个顺序。
+     */
+    Report("S19.54 re-hold before the operator stop", ReHoldNode(), 1);
+    fake_pitch = 0.0f;
+    Report("S19.55 restart for the operator stop", RestartFollow("1"), 1);
+
+    fake_pitch = 25.0f;   /* 裸目标12.5°，在±15°窗口内，确实有东西要发 */
+    PumpFollow(200U);
+    FollowStatus(&st);
+    Report("S19.56 active and sending",
+           (long)(st.sent_frames > 0U), 1L);
+    Report("S19.57 reports the node it controls",
+           (long)ImuFollow_ControlledNode(), (long)TEST_NODE_ID);
+
+    ImuFollow_NotifyExternalStop();
+    FollowStatus(&st);
+    Report("S19.58 operator stop cancels follow",
+           (long)st.exit_reason, (long)IMU_FOLLOW_EXIT_OPERATOR_STOP);
+    Report("S19.59 controlled node released",
+           (long)ImuFollow_ControlledNode(), 255L);
+    Report("S19.60 the operator's own stop is not doubled",
+           st.stop_requested, 0);
+
+    SimCan_ClearLog();
+    PumpFollow(500U);
+    Report("S19.61 not one frame after the stop",
+           (long)SimCan_SentCommand(STW_CMD_SET_POSITION), 0L);
+
+    /* ---- S19.62 急停 ---- */
+    Report("S19.62 re-hold before the estop", ReHoldNode(), 1);
+    fake_pitch = 0.0f;
+    Report("S19.63 restart for the estop", RestartFollow("1"), 1);
+
+    fake_pitch = 25.0f;
+    PumpFollow(200U);
+
+    MotorManager_RequestEmergencyStop();
+    PumpFollow(60U);
+    FollowStatus(&st);
+    Report("S19.64 estop cancels follow",
+           (long)st.exit_reason, (long)IMU_FOLLOW_EXIT_ESTOP);
+
+    SimCan_ClearLog();
+    PumpFollow(300U);
+    Report("S19.65 not one frame after the estop",
+           (long)SimCan_SentCommand(STW_CMD_SET_POSITION), 0L);
+    /* 跟随**不能**替操作者解除急停——它只会退出 */
+    Report("S19.66 follow did not clear the estop",
+           MotorManager_IsEmergencyStopped(), 1);
+    MotorManager_ClearEmergencyStop();
+
+    /* ---- S19.67 参数校验：非法参数不启动，也不发帧 ---- */
+    SimCan_ClearLog();
+    FollowCmd("START 8 YAW 1");
+    Report("S19.67 YAW not used in this version",
+           ImuFollow_IsActive(), 0);
+    FollowCmd("START 8 PITCH 2");
+    Report("S19.68 direction must be +1 or -1",
+           ImuFollow_IsActive(), 0);
+    FollowCmd("START 8 PITCH 0");
+    Report("S19.69 direction 0 rejected", ImuFollow_IsActive(), 0);
+    FollowCmd("START 99 PITCH 1");
+    Report("S19.70 unconfigured node rejected",
+           ImuFollow_IsActive(), 0);
+    Report("S19.71 none of them sent a frame",
+           (long)SimCan_SentCommand(STW_CMD_SET_POSITION), 0L);
+
+    /* ---- S19.72 没有IMU时：跟随起不来，原来那套电机功能照常 ---- */
+    FollowCmd("OFF");
+    fake_attached = 0U;
+    ImuFollow_SetOutput(NULL);
+    FollowCmd("START 8 PITCH 1");
+    FollowStatus(&st);
+    Report("S19.72 START without an IMU rejected",
+           ImuFollow_IsActive(), 0);
+    Report("S19.73 reason is the attitude source",
+           (long)st.exit_reason, (long)IMU_FOLLOW_EXIT_IMU_NOT_ATTACHED);
+
+    Report("S19.74 re-hold with no IMU at all", ReHoldNode(), 1);
+
+    SimCan_ClearLog();
+    Report("S19.75 SetPosition works without the IMU",
+           MotorManager_SetPosition(TEST_NODE_ID, 10.0f),
+           MOTOR_MGR_ACCEPTED_SENT);
+    /* 关节+10° → 电机轴 (零点 − 10/45) 转（方向-1、减速比8）。
+     * 零点就是ReHoldNode刚设的那个位置，所以基准是follow_pos而不是1.0。 */
+    Report("S19.76 and the frame really went out",
+           (long)SimCan_SentValue(STW_CMD_SET_POSITION, TEST_NODE_ID,
+                                  follow_pos - 10.0f / 45.0f), 1L);
+    Report("S19.77 configured node count unchanged",
+           MotorManager_GetNodeCount(), 1);
+
+    /* ---- S19.78 启用时要求电机基本停稳 ----
+     * 造一台"上一条POS还没走完"的电机：位置保持中、但关节在以
+     * 22.5°/s转（电机轴0.5转/秒，方向-1、减速比8换算到输出轴）。
+     * 这时候START必须被拒——参考位置会捕到一个移动中的值，
+     * 而且新目标会盖掉那条还没走完的POS。
+     */
+    fake_attached = 1U;
+    fake_streaming = 1U;
+    PumpFollow(120U);   /* 先让姿态流重新变新鲜 */
+
+    {
+        uint32_t begin = HAL_GetTick();
+
+        while ((uint32_t)(HAL_GetTick() - begin) < 60U)
+        {
+            InjectHeartbeat(TEST_NODE_ID, STW_STATE_CLOSED_LOOP);
+            InjectEncoder(TEST_NODE_ID, follow_pos, 0.5f);
+            MotorManager_Process();
+            HAL_Delay(1U);
+        }
+    }
+
+    SimCan_ClearLog();
+    FollowCmd("START 8 PITCH 1");
+    Report("S19.78 a moving motor refuses START",
+           ImuFollow_IsActive(), 0);
+    Report("S19.79 and it sent nothing",
+           (long)SimCan_SentCommand(STW_CMD_SET_POSITION), 0L);
+
+    /* 收尾：把节点停回IDLE，别把"还在位置保持"留给后面的用例 */
+    (void)MotorManager_RequestStop(TEST_NODE_ID);
+    Pump(2400U, STW_STATE_IDLE, follow_pos);
+
+    fake_attached = 1U;
+    FakeReset();
+}
+
 /* ------------------------------------------------------------------ */
 
 HAL_StatusTypeDef MotorManagerSimTest_Init(FDCAN_HandleTypeDef *can1,
@@ -3297,6 +4254,11 @@ HAL_StatusTypeDef MotorManagerSimTest_Init(FDCAN_HandleTypeDef *can1,
     TestTorqueMode();
     TestTorqueEncoding(can1);
     TestGroupSend(can1, can2);
+    /* 排在最后：它会往分流表里登记一项，而那张表在InitWithConfig时清空。 */
+    TestImuDispatch();
+    /* 也排在最后：它自己会再InitWithConfig一次换回单节点配置表，
+     * 把S18的登记和S14的八节点表一起结束掉。 */
+    TestImuFollow(can1, can2);
 
     char summary[96];
     snprintf(summary, sizeof(summary),

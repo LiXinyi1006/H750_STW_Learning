@@ -69,6 +69,7 @@ typedef enum
     MOTOR_CONFIG_ERR_DIRECTION,   /* 方向不是+1或-1 */
     MOTOR_CONFIG_ERR_ANGLE,       /* 角度限位非有限、顺序颠倒或不含零点 */
     MOTOR_CONFIG_ERR_VELOCITY,    /* 速度上限不是有限正数 */
+    MOTOR_CONFIG_ERR_NODE_RESERVED, /* 节点ID落在保留给非电机设备的号段 */
     MOTOR_CONFIG_ERR_COUNT_       /* 哨兵，仅用于数组定长 */
 } MotorConfig_Error;
 

@@ -63,8 +63,18 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # 但文件本身与CAN实现无关，放在公共列表里省得以后多一处开关。
     00ProjectRoot/0_BoardBSP/Key/bsp_key.c
     00ProjectRoot/1_Devices/STW_Motor/stw_motor.c
+    # IMU设备层只依赖板级CAN帧类型，不依赖任何电机代码，所以放在公共列表里：
+    # 三个应用入口（含SimTest）都能直接调用它做解析用例。
+    00ProjectRoot/1_Devices/DM_IMU/dm_imu.c
     00ProjectRoot/4_Application/MotorManager/motor_config.c
     00ProjectRoot/4_Application/MotorManager/motor_manager.c
+    # IMU位置跟随：只依赖管理层和数学库，不认识串口也不认识板级CAN，
+    # 所以放在公共列表里，模拟构建能直接对同一份实现跑用例。
+    #
+    # **模拟姿态流的注入点在调用方**（串口应用接真实IMU快照，SimTest接自己
+    # 造的假流），本文件里没有任何测试开关——正常固件跑的是和测试里
+    # 一模一样的这份代码，没有"测试专用分支"能掩盖行为差异。
+    00ProjectRoot/4_Application/ImuFollow/imu_follow.c
 )
 
 # Add include paths
@@ -73,7 +83,9 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     00ProjectRoot/0_BoardBSP/UART
     00ProjectRoot/0_BoardBSP/Key
     00ProjectRoot/1_Devices/STW_Motor
+    00ProjectRoot/1_Devices/DM_IMU
     00ProjectRoot/4_Application/MotorManager
+    00ProjectRoot/4_Application/ImuFollow
 )
 
 # 应用入口二选一，默认保持原来的串口测试应用。
@@ -120,9 +132,13 @@ elseif(MOTOR_MANAGER_SELFTEST)
 else()
     target_sources(${CMAKE_PROJECT_NAME} PRIVATE
         00ProjectRoot/4_Application/MotorTest/motor_test.c
+        00ProjectRoot/4_Application/ImuDemo/imu_demo.c
+        00ProjectRoot/3_Algorithm/MotionObserver/motion_observer.c
     )
     target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
         00ProjectRoot/4_Application/MotorTest
+        00ProjectRoot/4_Application/ImuDemo
+        00ProjectRoot/3_Algorithm/MotionObserver
     )
 endif()
 
