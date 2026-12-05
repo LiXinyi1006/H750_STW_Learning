@@ -288,6 +288,7 @@ HAL_StatusTypeDef BSP_CAN_Send(FDCAN_HandleTypeDef *can, uint32_t id,
         record->cmd = (uint8_t)(id & 0x1FU);
         record->node_id = (uint8_t)(id >> 5U);
         record->bus_index = bus;
+        record->remote_length = 0U;
         record->value = 0.0f;
         record->value2 = 0.0f;
 
@@ -328,6 +329,21 @@ HAL_StatusTypeDef BSP_CAN_Send(FDCAN_HandleTypeDef *can, uint32_t id,
     }
 
     return HAL_OK;
+}
+
+HAL_StatusTypeDef BSP_CAN_RequestRemote(FDCAN_HandleTypeDef *can,
+                                       uint32_t id, uint8_t expected_length)
+{
+    if (expected_length > 8U) return HAL_ERROR;
+    const uint32_t before = log_count;
+    const HAL_StatusTypeDef result = BSP_CAN_Send(can, id, NULL, 0U);
+    if (log_count > before) tx_log[before].remote_length = expected_length;
+    return result;
+}
+
+void BSP_CAN_ServiceRemote(void)
+{
+    /* 模拟层不模拟重传，按已有发送结果直接记录入队。 */
 }
 
 uint8_t BSP_CAN_TxQueueDrained(FDCAN_HandleTypeDef *can)

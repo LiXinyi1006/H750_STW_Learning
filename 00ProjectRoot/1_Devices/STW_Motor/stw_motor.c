@@ -245,6 +245,12 @@ HAL_StatusTypeDef Motor_SetTrajectoryAcceleration(
         can, node_id, STW_CMD_SET_TRAJ_ACCEL, data, 8U);
 }
 
+HAL_StatusTypeDef Motor_RequestDriveTorque(FDCAN_HandleTypeDef *can, uint8_t node_id)
+{
+    if (node_id > 63U) return HAL_ERROR;
+    return BSP_CAN_RequestRemote(can, ((uint32_t)node_id << 5U) | STW_CMD_GET_TORQUES, 8U);
+}
+
 STW_RxResult Motor_ParseFrame(Motor_t *motor, const BSP_CAN_Frame *frame, uint32_t now)
 {
     if (motor == NULL || frame == NULL || frame->id > 0x7FFU ||
@@ -267,6 +273,22 @@ STW_RxResult Motor_ParseFrame(Motor_t *motor, const BSP_CAN_Frame *frame, uint32
             motor->feedback_updated = 1U;
             motor->feedback_tick = now;
             return STW_RX_POSITION;
+        case STW_CMD_GET_TORQUES:
+        {
+            float target_nm;
+            float feedback_nm;
+            memcpy(&target_nm, frame->data, sizeof(target_nm));
+            memcpy(&feedback_nm, frame->data + 4U, sizeof(feedback_nm));
+            if (!isfinite(target_nm) || !isfinite(feedback_nm)) return STW_RX_IGNORED;
+
+            /* 力矩回应独立计时，不能让它给心跳或位置反馈续期。 */
+            motor->drive_torque.setpoint_nm = target_nm;
+            motor->drive_torque.feedback_nm = feedback_nm;
+            motor->drive_torque.tick_ms = now;
+            motor->drive_torque.sequence++;
+            motor->drive_torque.valid = 1U;
+            return STW_RX_TORQUE;
+        }
         default:
             return STW_RX_IGNORED;
     }

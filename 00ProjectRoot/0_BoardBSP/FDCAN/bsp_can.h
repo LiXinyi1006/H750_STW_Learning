@@ -3,7 +3,7 @@
 
 #include "stm32h7xx_hal.h"
 
-/* 板级层只处理Classic CAN标准数据帧，不认识电机节点或命令。
+/* 板级层只处理Classic CAN标准帧，不认识电机节点或命令。
  * 显式传入句柄，避免把模块绑定到全局hfdcan1。
  * length使用实际字节数0~8，不向上层暴露HAL的DLC编码。 */
 typedef struct
@@ -22,6 +22,11 @@ HAL_StatusTypeDef BSP_CAN_Start(FDCAN_HandleTypeDef *can);
  */
 HAL_StatusTypeDef BSP_CAN_Send(FDCAN_HandleTypeDef *can, uint32_t id,
                               const uint8_t *data, uint8_t length);
+/* 远程请求不携带数据；expected_length 是期望回包的DLC。 */
+HAL_StatusTypeDef BSP_CAN_RequestRemote(FDCAN_HandleTypeDef *can,
+                                       uint32_t id, uint8_t expected_length);
+/* 推进待发诊断请求的超时，即使串口已关闭采集也要调用。 */
+void BSP_CAN_ServiceRemote(void);
 /* HAL_BUSY表示当前没有报文；HAL_ERROR也用于拒绝不支持的帧格式。 */
 HAL_StatusTypeDef BSP_CAN_Receive(FDCAN_HandleTypeDef *can, BSP_CAN_Frame *frame);
 

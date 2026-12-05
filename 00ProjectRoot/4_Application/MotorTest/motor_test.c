@@ -1,8 +1,12 @@
 #include "motor_test.h"
+#include "force6d.h"
+#include "spring_displacement.h"
 #include "motor_manager.h"
 #include "motion_observer.h"
 #include "imu_demo.h" /* IMU演示：只读，不产生任何电机命令 */
 #include "imu_follow.h" /* 单关节位置跟随：只走位置环，不碰FF/TQ */
+#include "m2006_app.h" /* CAN1的C610 ID4替代STW节点4 */
+#include "m2006.h" /* 设备列表复用M2006实际速度上限 */
 #include "bsp_uart.h" /* 串口字节由板级中断缓冲区提供 */
 #include "bsp_key.h"  /* 板载按键：急停的触发源。管理层不认识它 */
 #include "main.h" /* 应用决定LED提示，设备驱动不依赖板载LED */
@@ -173,7 +177,7 @@ static void ProcessCanRaw(void)
 /* 指令回复加节点前缀，便于区分是哪台电机的结果。 */
 static void Motor_Print(uint8_t node_id, const char *message)
 {
-    char text[160];
+    char text[224];
     snprintf(text, sizeof(text), "ID=%u %s",
              (unsigned int)node_id, message);
     UART_Print(text);
@@ -1050,7 +1054,7 @@ static void PrintArrivalStatus(uint8_t node_id,
 static void PrintStatus(uint8_t node_id)
 {
     MotorManager_Status status;
-    char text[150];
+    char text[208];
 
     if (MotorManager_GetStatus(node_id, &status) != MOTOR_MGR_ACCEPTED)
     {
@@ -1061,14 +1065,17 @@ static void PrintStatus(uint8_t node_id)
     if (status.feedback_valid != 0U && isfinite(status.position_rev))
     {
         snprintf(text, sizeof(text),
-                 "%s fresh=%u zero=%u ANGLE=%.2f deg pos_raw=%.3f state=%u error=0x%08lX\r\n",
+                 "%s fresh=%u zero=%u ANGLE=%.2f deg pos_raw=%.3f state=%u error=0x%08lX "
+                 "vel_rpm=%.6g run=%u stop=%u\r\n",
                  status.online != 0U ? "ONLINE" : "OFFLINE",
                  (unsigned int)status.feedback_fresh,
                  (unsigned int)status.zero_valid,
                  (double)status.angle_deg,
                  (double)status.position_rev,
                  (unsigned int)status.axis_state,
-                 (unsigned long)status.axis_error);
+                 (unsigned long)status.axis_error,
+                 (double)status.output_velocity_deg_s / 6.0,
+                 (unsigned int)status.run_requested, (unsigned int)status.stop_pending);
     }
     else
     {
@@ -1104,6 +1111,32 @@ static void PrintStatus(uint8_t node_id)
                  (unsigned long)status.torque_remaining_ms);
         Motor_Print(node_id, text);
     }
+}
+
+/* 上位机从当前绑定表读取节点与单位，避免把台架“两台”的接线写死。 */
+static void PrintDeviceList(void)
+{
+    char text[160];
+    uint8_t count = 1U; /* M2006条目 */
+    snprintf(text, sizeof(text), "DEVICE M2006 id=%u bus=1 max_rpm=%.6g\r\n",
+             (unsigned int)M2006_ESC_ID, (double)M2006_MAX_OUTPUT_RPM);
+    UART_Print(text);
+    for (uint8_t i = 0U; i < MotorManager_GetNodeCount(); ++i)
+    {
+        const uint8_t id = MotorManager_GetNodeId(i);
+        MotorConfig config;
+        if (MotorManager_GetNodeConfig(id, &config) != MOTOR_MGR_ACCEPTED) continue;
+        snprintf(text, sizeof(text),
+                 "DEVICE STW id=%u bus=%u ratio=%.6g min_deg=%.6g max_deg=%.6g max_rev_s=%.6g pos_max_deg_s=%.9g\r\n",
+                 (unsigned int)id, (unsigned int)config.bus_index + 1U,
+                 (double)config.gear_ratio, (double)config.min_angle_deg,
+                 (double)config.max_angle_deg, (double)config.max_velocity_rev_s,
+                 (double)MotorManager_GetPositionSpeedLimitDegS(&config));
+        UART_Print(text);
+        count++;
+    }
+    snprintf(text, sizeof(text), "DEVICE LIST DONE count=%u\r\n", (unsigned int)count);
+    UART_Print(text);
 }
 
 /* 只读总线诊断：报告每条总线的收帧情况和FDCAN协议状态。
@@ -1831,6 +1864,121 @@ static void ProcessObserver(void)
     UART_Print(text);
 }
 
+/* 遥测只选一台STW，每100ms最多查询和显示各一次。
+ * 独立记序号：数据失效或没有回包时不把旧力矩重复画成新点。 */
+#define TORQUE_STREAM_PERIOD_MS   100U
+#define TORQUE_STREAM_TIMEOUT_MS  500U
+#define TORQUE_STREAM_RETRY_MS    1000U
+static struct
+{
+    uint8_t enabled;
+    uint8_t node;
+    uint8_t missing_reported;
+    uint32_t sequence;
+    uint32_t poll_tick;
+    uint32_t request_tick;
+    uint32_t sample_tick;
+} torque_stream;
+
+static void HandleTorqueStream(char *args)
+{
+    if (strcmp(args, "OFF") == 0)
+    {
+        torque_stream.enabled = 0U;
+        UART_Print("TSTREAM OFF\r\n");
+        return;
+    }
+    if (*args == '\0')
+    {
+        UART_Print("FORMAT: TSTREAM <STW-ID> / TSTREAM OFF\r\n");
+        return;
+    }
+
+    uint8_t id;
+    if (ParseNodeId(&args, &id) == 0U) return;
+    if (*args != '\0')
+    {
+        UART_Print("FORMAT: TSTREAM <STW-ID> / TSTREAM OFF\r\n");
+        return;
+    }
+    STW_TorqueFeedback sample;
+    if (MotorManager_GetDriveTorque(id, &sample) != MOTOR_MGR_ACCEPTED) return;
+
+    const uint32_t now = HAL_GetTick();
+    torque_stream.node = id;
+    torque_stream.sequence = sample.sequence;
+    torque_stream.poll_tick = now - TORQUE_STREAM_PERIOD_MS;
+    torque_stream.request_tick = torque_stream.poll_tick;
+    torque_stream.sample_tick = now;
+    torque_stream.missing_reported = 0U;
+    torque_stream.enabled = 1U;
+    Motor_Print(id, "TSTREAM ON, UP TO 10Hz, WAITING FOR DRIVE TORQUE\r\n");
+}
+
+static void ProcessTorqueStream(void)
+{
+    if (torque_stream.enabled == 0U) return;
+    const uint32_t now = HAL_GetTick();
+    if ((uint32_t)(now - torque_stream.poll_tick) < TORQUE_STREAM_PERIOD_MS) return;
+    torque_stream.poll_tick = now;
+
+    const unsigned int id = torque_stream.node;
+    MotorManager_Status status;
+    STW_TorqueFeedback sample;
+    const uint8_t online =
+        MotorManager_GetStatus(torque_stream.node, &status) == MOTOR_MGR_ACCEPTED &&
+        status.online != 0U;
+    if (online &&
+        MotorManager_GetDriveTorque(torque_stream.node, &sample) == MOTOR_MGR_ACCEPTED &&
+        sample.valid != 0U && sample.sequence != torque_stream.sequence &&
+        (uint32_t)(now - sample.tick_ms) <= TORQUE_STREAM_TIMEOUT_MS)
+    {
+        torque_stream.sequence = sample.sequence;
+        torque_stream.sample_tick = sample.tick_ms;
+        torque_stream.missing_reported = 0U;
+
+        /* 字段名含节点号和单位，串口助手会各建一条曲线。
+         * 角度是最近的有效输出轴角度，未设零点或失鲜时只输出力矩。
+         * [t_ms:...] 是STM32收到力矩帧的时间；方括号避免被识别成曲线。 */
+        char text[192];
+        if (status.feedback_fresh && status.zero_valid &&
+            isfinite(status.position_rev) && isfinite(status.angle_deg))
+        {
+            snprintf(text, sizeof(text),
+                     "stw%u_drive_torque_nm=%.6g stw%u_torque_target_nm=%.6g "
+                     "stw%u_angle_deg=%.6g [t_ms:%lu]\r\n",
+                     id, (double)sample.feedback_nm, id, (double)sample.setpoint_nm,
+                     id, (double)status.angle_deg, (unsigned long)sample.tick_ms);
+        }
+        else
+        {
+            snprintf(text, sizeof(text),
+                     "stw%u_drive_torque_nm=%.6g stw%u_torque_target_nm=%.6g [t_ms:%lu]\r\n",
+                     id, (double)sample.feedback_nm, id, (double)sample.setpoint_nm,
+                     (unsigned long)sample.tick_ms);
+        }
+        UART_Print(text);
+    }
+
+    /* 长时间没有回包时，探测降到1Hz；电机不在线时管理层直接拒绝。 */
+    const uint8_t missing =
+        (uint32_t)(now - torque_stream.sample_tick) >= TORQUE_STREAM_TIMEOUT_MS;
+    if (missing && torque_stream.missing_reported == 0U)
+    {
+        Motor_Print(torque_stream.node, online
+                    ? "TSTREAM NO FRESH 0x1C REPLY; CHECK CAN / DRIVE FIRMWARE\r\n"
+                    : "TSTREAM WAITING: NODE OFFLINE\r\n");
+        torque_stream.missing_reported = 1U;
+    }
+    /* 即使队列有空位，停止、启动等控制任务也优先；查询失败不阻塞重发。 */
+    const uint32_t request_period = missing ? TORQUE_STREAM_RETRY_MS : TORQUE_STREAM_PERIOD_MS;
+    if (online && (uint32_t)(now - torque_stream.request_tick) >= request_period)
+    {
+        torque_stream.request_tick = now;
+        (void)MotorManager_RequestDriveTorque(torque_stream.node);
+    }
+}
+
 /* 支持POS 1 5、P 1、Z 1、X 1等；单字符指令始终控制默认节点8。
  * STATUS 1 / STATUS ALL用于查询，不会使电机运动。
  * BURST <ID> <COUNT>是发送队列诊断，绕过所有状态检查连续发帧，
@@ -1850,15 +1998,38 @@ static void HandleLine(char *line)
      * 恰恰说明主机还在、只是我们没看懂。
      */
     MotorManager_NotifyHostAlive();
+    M2006App_NotifyHostAlive();
 
     char *args = line;
     while (*args != '\0' && !isspace((unsigned char)*args)) args++;
     if (*args != '\0') *args++ = '\0';
     while (isspace((unsigned char)*args)) args++;
 
+    if (strcmp(line, "FORCE") == 0)
+    {
+        Force6D_HandleCommand(args);
+        return;
+    }
+    if (strcmp(line, "DISP") == 0)
+    {
+        SpringDisplacement_HandleCommand(args);
+        return;
+    }
+    if (strcmp(line, "M2006") == 0)
+    {
+        M2006App_HandleCommand(args);
+        return;
+    }
+    if (M2006App_HandleLegacy(line, args)) return;
+
     if (strcmp(line, "OBS") == 0)
     {
         HandleObserver(args);
+        return;
+    }
+    if (strcmp(line, "TSTREAM") == 0)
+    {
+        HandleTorqueStream(args);
         return;
     }
 
@@ -1884,6 +2055,8 @@ static void HandleLine(char *line)
      */
     if (strcmp(line, "STOP") == 0 && strcmp(args, "ALL") == 0)
     {
+        M2006App_Stop();
+        UART_Print("M2006 ZERO CURRENT REQUESTED; CHECK STATUS 4 FOR SPEED\r\n");
         /* STOP ALL是操作者的收手动作：先取消跟随，再逐台请求停止。
          * 反过来的话，跟随会在停止流程推进期间又下发一帧目标，
          * 那一帧正好落在停止还没确认的窗口里。第一个参数是"外部停止"，
@@ -1906,10 +2079,16 @@ static void HandleLine(char *line)
     }
     if (strcmp(line, "STATUS") == 0 && strcmp(args, "ALL") == 0)
     {
+        M2006App_PrintStatus();
         for (uint8_t i = 0U; i < MotorManager_GetNodeCount(); i++)
         {
             PrintStatus(MotorManager_GetNodeId(i));
         }
+        return;
+    }
+    if (strcmp(line, "NODES") == 0 && *args == '\0')
+    {
+        PrintDeviceList();
         return;
     }
     /* 总线诊断：只读，不带参数 */
@@ -1958,9 +2137,11 @@ static void HandleLine(char *line)
         return;
     }
     uint8_t is_pos = strcmp(line, "POS") == 0;
+    uint8_t is_vel = strcmp(line, "VEL") == 0;
+    uint8_t is_pvel = strcmp(line, "PVEL") == 0;
     uint8_t is_status = strcmp(line, "STATUS") == 0;
     uint8_t is_single = strlen(line) == 1U && strchr("SsRrXxZzPp+-0", line[0]) != NULL;
-    if (!is_pos && !is_status && !is_single)
+    if (!is_pos && !is_vel && !is_pvel && !is_status && !is_single)
     {
         UART_Print("UNKNOWN COMMAND\r\n");
         return;
@@ -1977,7 +2158,33 @@ static void HandleLine(char *line)
         return;
     }
 
-    if (is_pos)
+    if (is_pvel)
+    {
+        if (BlockIfFollowing(node_id, "PVEL") != 0U) return;
+        float speed_deg_s;
+        if (!ParseFloatArg(&args, "output deg/s", &speed_deg_s)) return;
+        if (*args != '\0' || speed_deg_s <= 0.0f)
+        {
+            Motor_Print(node_id, "REJECTED: PVEL <STW-ID> <POSITIVE_OUTPUT_DEG_S>\r\n");
+            return;
+        }
+        PrintStartPositionResult(node_id, MotorManager_StartPositionAtSpeed(node_id, speed_deg_s));
+    }
+    else if (is_vel)
+    {
+        /* 只增加可填数值的入口；限速、零点、模式与启停仍由管理器把关。
+         * 速度单位为电机轴转/秒，正负号沿用配置定义的关节方向。 */
+        if (BlockIfFollowing(node_id, "VEL") != 0U) return;
+        float velocity;
+        if (!ParseFloatArg(&args, "motor rev/s", &velocity)) return;
+        if (*args != '\0')
+        {
+            UART_Print("FORMAT: VEL <STW-ID> <MOTOR_REV_S>\r\n");
+            return;
+        }
+        PrintStartVelocityResult(node_id, MotorManager_StartVelocity(node_id, velocity));
+    }
+    else if (is_pos)
     {
         /* 和"+/-/0/P/Z"同一个道理：跟随占用期间不接受别的位置目标 */
         if (BlockIfFollowing(node_id, "POS") != 0U) return;
@@ -2156,15 +2363,22 @@ HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can1,
     MotorManager_SetRxObserver(CaptureCanRaw, NULL);
     UART_Print("CANRAW = CAN1 3s RX CAPTURE; CANRAW OFF = CANCEL (READ ONLY)\r\n");
     observer_enabled = 0U;
+    torque_stream.enabled = 0U;
     MotionObserver_Reset(&motion_observer);
 
     /* IMU排在电机管理就绪之后：分流回调注册在管理层的收帧循环上，
      * 那循环本身要先有节点表和总线句柄。注册失败不影响电机侧。
      */
     IMU_Demo_Init();
+    /* CAN仍只有管理层读取；0x204完整ID的反馈经辅助分流进入M2006。 */
+    if (M2006App_Init(can1, UART_Print) != HAL_OK)
+    {
+        UART_Print("M2006 INIT FAILED: AUX FRAME REGISTRATION\r\n");
+        return HAL_ERROR;
+    }
 
     /* 跟随层排在IMU之后：它的姿态来源就是IMU演示层的只读快照。
-     * 传入NULL表示用默认参数（增益0.5、偏移±15°、10°/s、20ms/200ms）。
+     * 传入NULL表示用imu_follow.h的默认参数，目标仍受所选节点的角度限位约束。
      *
      * **Init不会启用跟随。** 这里只是把线接上，没有任何"上电自动开始"的
      * 路径——真要动电机，必须在串口上显式发FOLLOW START。
@@ -2178,10 +2392,13 @@ HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can1,
     UART_Print(
     "COMMANDS: S=FORWARD R=REVERSE X=IDLE Z=ZERO P=HOLD "
     "+=10deg -=-10deg 0=ZERO TARGET (DEFAULT ID=8)\r\n");
-    UART_Print("NODES: 1-4=FDCAN1 5-8=FDCAN2; P/Z/X/S/R <ID>; POS <ID> <DEG>; STATUS <ID>/ALL\r\n");
+    UART_Print("STW: 1-3=FDCAN1 5-8=FDCAN2; P/Z/X/S/R <ID>; POS <ID> <DEG>; STATUS <ID>/ALL\r\n");
+    UART_Print("M2006: CAN1 C610 ID4; M2006 SPEED <-100..100 OUTPUT_RPM> / STOP / STATUS\r\n");
+    UART_Print("M2006 ALIASES: S 4=+30rpm R 4=-30rpm X 4=ZERO CURRENT; NO P/Z/POS/GROUP\r\n");
     UART_Print("STOP ALL = REQUEST IDLE FOR ALL CONFIGURED MOTORS\r\n");
     UART_Print("GROUP EXAMPLE: GROUP 8:5 1:-5\r\n");
     UART_Print("CAN = BUS DIAGNOSTICS (READ ONLY)\r\n");
+    UART_Print("TSTREAM <STW-ID> / TSTREAM OFF = DRIVE TORQUE TELEMETRY\r\n");
     UART_Print("BOARD KEY = EMERGENCY STOP: LATCHES, STOPS ALL; "
                "ESTOP CLEAR TO RESUME\r\n");
     UART_Print("BURST <ID> <COUNT> = TX QUEUE TEST (1..64, NO STATE CHECKS)\r\n");
@@ -2216,6 +2433,7 @@ void MotorTest_Process(void)
      */
     if (BSP_Key_TakePress() != 0U)
     {
+        M2006App_Stop();
         /* 急停是操作者的最高优先级动作，跟随必须当场让路。
          * 只转告、不在这里请求停止——下面那句RequestEmergencyStop
          * 已经会给每台登记停止，跟随自己再发一条只会重复。
@@ -2257,6 +2475,10 @@ void MotorTest_Process(void)
     MotorManager_Process();
 
     /* 心跳活动指示：一个主循环周期内收到多个心跳只翻转一次 */
+    /* 单次5ms调度；同时检查管理层急停与已启用的主机超时。 */
+    M2006App_Process();
+    Force6D_Poll();
+    SpringDisplacement_Process();
     if (MotorManager_TakeHeartbeatActivity() != 0U)
     {
         HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
@@ -2273,18 +2495,20 @@ void MotorTest_Process(void)
      * 未启用时这个调用立刻返回，不做任何事。
      */
     ImuFollow_Process();
+    ProcessTorqueStream();
 
     /* 每秒只打印一台，轮流输出，避免节点增加后刷屏。
      * 两节点时每台每2秒显示一次；状态更新仍持续进行。
      *
-     * OBS、IMU STREAM和FOLLOW在跑时同样让路：几路输出叠在一起就没人看得清，
+     * OBS、IMU STREAM、TSTREAM和FOLLOW在跑时同样让路：几路输出叠在一起就没人看得清，
      * 而且每行printf都要等串口队列，抢的是CAN收帧的时间。
      * 让路只停打印，电机状态照常更新。
      *
      * FOLLOW用IsEngaged而不是IsActive：PREVIEW一帧都不发，但它每200ms
      * 打自己的预览行，和这里的轮转STATUS照样会插花。
      */
-    if (observer_enabled == 0U && IMU_Demo_IsStreaming() == 0U &&
+    if (observer_enabled == 0U && torque_stream.enabled == 0U &&
+        IMU_Demo_IsStreaming() == 0U &&
         ImuFollow_IsEngaged() == 0U &&
         (uint32_t)(HAL_GetTick() - print_tick) >= PRINT_PERIOD_MS)
     {

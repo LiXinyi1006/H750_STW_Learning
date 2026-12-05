@@ -4,6 +4,7 @@
 #include "stm32h7xx_hal.h"
 #include "motor_config.h"
 #include "bsp_can.h" /* 非电机设备的分流回调按板级帧类型交付 */
+#include "stw_motor.h" /* 驱动器原始力矩反馈的值类型 */
 
 /* 电机管理模块：持有电机配置表和各节点运行数据，负责在线判断、反馈有效性、
  * 位置/速度启停状态机、CAN反馈收发与按节点分发、运行期异常监测。
@@ -647,6 +648,11 @@ uint8_t MotorManager_TakeHeartbeatActivity(void);
  * 只读，不改变任何状态。 */
 MotorManager_Result MotorManager_GetStatus(uint8_t node_id,
                                            MotorManager_Status *out);
+/* 采样与角度、心跳各自计时。valid仅表示收到过有效样本。 */
+MotorManager_Result MotorManager_GetDriveTorque(uint8_t node_id,
+                                                STW_TorqueFeedback *out);
+/* 只读请求；未在线、启停/急停推进、队列非空时跳过本次查询。 */
+HAL_StatusTypeDef MotorManager_RequestDriveTorque(uint8_t node_id);
 
 /* 查询单个节点的**固定配置**副本（节点ID、总线、减速比、方向、角度限位、
  * 速度上限）。out按值拷出，调用方改它不影响管理模块。
@@ -692,6 +698,10 @@ MotorManager_Result MotorManager_GetBusStatus(uint8_t bus_index,
  * 受理后异步推进，进度见POSITION_READY / POSITION_START_* 事件。
  */
 MotorManager_Result MotorManager_StartPosition(uint8_t node_id);
+/* output_deg_s 为减速后输出轴角速度上限，0 沿用默认轨迹。 */
+MotorManager_Result MotorManager_StartPositionAtSpeed(uint8_t node_id, float output_deg_s);
+/* 提供给 NODES 的轨迹速度上限，单位为输出轴 °/s。cfg 来自已校验的节点配置。 */
+float MotorManager_GetPositionSpeedLimitDegS(const MotorConfig *cfg);
 
 /* 速度模式启动或运行中调速。
  * velocity_rev_s：目标速度，单位仍是电机轴转/秒（本次不改变单位），

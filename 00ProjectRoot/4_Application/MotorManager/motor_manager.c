@@ -144,6 +144,8 @@ _Static_assert(MOTOR_CONFIG_MAX_NODES == MOTOR_MANAGER_MAX_NODES,
 
 /* 力矩流程里步骤之间的节拍，与启动流程一致 */
 #define TORQUE_STEP_MS            20U
+#define POSITION_TRAJECTORY_DEFAULT_REV_S 0.5f  /* P 指令的默认速度，电机轴转/秒 */
+#define POSITION_TRAJECTORY_MAX_REV_S     1.0f  /* PVEL 的台架上限，仍受各节点限速约束 */
 
 /* 这是STM32的软件任务步骤，不是电机心跳中的axis_state。
  * 每次主循环只执行当前到期的一步，然后立即返回。
@@ -238,6 +240,7 @@ typedef struct
     uint32_t start_begin_tick;     /* 整条位置启动流程的起点，用于总超时 */
     uint32_t start_heartbeat_tick; /* 闭环请求发送前的心跳时间，用于区分旧反馈 */
     float start_hold_rev;          /* 启动时捕获的保持位置，单位：电机轴转数 */
+    float start_trajectory_rev_s;  /* 本次位置轨迹的速度上限，单位：电机轴转/秒 */
 
     /* 速度启动任务，与位置启动互斥 */
     SpeedStartStep speed_step;
@@ -1014,7 +1017,7 @@ static void ProcessPositionStart(MotorSlot *slot)
     {
         case POS_START_VELOCITY:
             status = Motor_SetTrajectoryVelocity(
-                slot->can, slot->motor.node_id, 0.5f);
+                slot->can, slot->motor.node_id, slot->start_trajectory_rev_s);
             next_step = POS_START_ACCELERATION;
             break;
 
@@ -2107,6 +2110,8 @@ void MotorManager_Process(void)
     /* 就绪之前不接收也不发送任何CAN帧 */
     if (manager_ready == 0U) return;
 
+    BSP_CAN_ServiceRemote();
+
     /* 先处理反馈，尽量用最新状态检查应用层的请求 */
     ReceiveMotorFrames();
 
@@ -2369,6 +2374,35 @@ MotorManager_Result MotorManager_GetStatus(uint8_t node_id,
     return MOTOR_MGR_ACCEPTED;
 }
 
+MotorManager_Result MotorManager_GetDriveTorque(uint8_t node_id,
+                                                STW_TorqueFeedback *out)
+{
+    if (out == NULL) return MOTOR_MGR_REJECTED_ARG;
+    if (manager_ready == 0U) return MOTOR_MGR_REJECTED_NOT_INIT;
+    MotorSlot *slot = FindMotor(node_id, ANY_BUS_INDEX);
+    if (slot == NULL) return MOTOR_MGR_REJECTED_NODE;
+    *out = slot->motor.drive_torque;
+    return MOTOR_MGR_ACCEPTED;
+}
+
+HAL_StatusTypeDef MotorManager_RequestDriveTorque(uint8_t node_id)
+{
+    if (manager_ready == 0U) return HAL_ERROR;
+    MotorSlot *slot = FindMotor(node_id, ANY_BUS_INDEX);
+    if (slot == NULL || !MotorOnline(&slot->motor, HAL_GetTick())) return HAL_ERROR;
+
+    /* 诊断优先级最低，尤其不能占用正在执行的启停和批量控制。 */
+    if (MotorManager_IsEmergencyStopped() || MotorManager_AnyStopPending() ||
+        group_send.active || slot->start_step != POS_START_NONE ||
+        slot->speed_step != SPEED_START_NONE ||
+        slot->torque_phase == MOTOR_MGR_TORQUE_MODE_ARMING ||
+        !BSP_CAN_TxQueueDrained(slot->can))
+    {
+        return HAL_BUSY;
+    }
+    return Motor_RequestDriveTorque(slot->can, node_id);
+}
+
 MotorManager_Result MotorManager_GetBusStatus(uint8_t bus_index,
                                               MotorManager_BusStatus *out)
 {
@@ -2522,10 +2556,37 @@ static MotorManager_Result PrepareTarget(MotorSlot *slot,
 
 MotorManager_Result MotorManager_StartPosition(uint8_t node_id)
 {
+    return MotorManager_StartPositionAtSpeed(node_id, 0.0f);
+}
+
+static float PositionTrajectoryMaxRevS(const MotorConfig *cfg)
+{
+    return fminf(cfg->max_velocity_rev_s, POSITION_TRAJECTORY_MAX_REV_S);
+}
+
+float MotorManager_GetPositionSpeedLimitDegS(const MotorConfig *cfg)
+{
+    return PositionTrajectoryMaxRevS(cfg) * 360.0f / cfg->gear_ratio;
+}
+
+MotorManager_Result MotorManager_StartPositionAtSpeed(uint8_t node_id, float output_deg_s)
+{
     if (manager_ready == 0U) return MOTOR_MGR_REJECTED_NOT_INIT;
 
     MotorSlot *slot = FindMotor(node_id, ANY_BUS_INDEX);
     if (slot == NULL) return MOTOR_MGR_REJECTED_NODE;
+
+    /* 先用输出轴 °/s 检查上位机请求，再换算为驱动器接收的电机轴转/秒。 */
+    if (!isfinite(output_deg_s) || output_deg_s < 0.0f ||
+        output_deg_s > MotorManager_GetPositionSpeedLimitDegS(slot->cfg))
+    {
+        return MOTOR_MGR_REJECTED_SPEED_LIMIT;
+    }
+    const float max_rev_s = PositionTrajectoryMaxRevS(slot->cfg);
+    const float trajectory_rev_s = fminf(max_rev_s,
+        (output_deg_s == 0.0f) ? POSITION_TRAJECTORY_DEFAULT_REV_S :
+                                 output_deg_s / 360.0f * slot->cfg->gear_ratio);
+    if (trajectory_rev_s <= 0.0f) return MOTOR_MGR_REJECTED_SPEED_LIMIT;
 
     uint32_t now = HAL_GetTick();
 
@@ -2584,6 +2645,7 @@ MotorManager_Result MotorManager_StartPosition(uint8_t node_id)
      * 那一步会重新读一次位置，避免用到这里已经过时的值。
      */
     slot->start_hold_rev = slot->motor.position_rev;
+    slot->start_trajectory_rev_s = trajectory_rev_s;
     slot->start_step = POS_START_VELOCITY;
     slot->start_step_tick = now;
 

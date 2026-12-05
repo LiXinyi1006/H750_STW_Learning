@@ -26,6 +26,7 @@ typedef struct
     uint8_t cmd;
     uint8_t node_id;
     uint8_t bus_index;
+    uint8_t remote_length;  /* 力矩查询RTR期望8字节；普通数据帧记0 */
     float   value;
     float   value2;
 } SimCan_TxRecord;

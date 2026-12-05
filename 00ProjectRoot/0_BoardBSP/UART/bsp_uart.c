@@ -1,4 +1,7 @@
 #include "bsp_uart.h"
+#if !defined(MOTOR_MANAGER_SELFTEST) && !defined(MOTOR_MANAGER_SIMTEST)
+#include "force6d.h"
+#endif
 
 #include <stdio.h>
 
@@ -226,7 +229,13 @@ void BSP_UART_TxTick(void)
  */
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
-    if (huart != rx_uart) return;
+    if (huart != rx_uart)
+    {
+#if !defined(MOTOR_MANAGER_SELFTEST) && !defined(MOTOR_MANAGER_SIMTEST)
+        Force6D_RxComplete(huart);
+#endif
+        return;
+    }
 
     uint16_t next = (uint16_t)((rx_head + 1U) & RX_BUFFER_MASK);
 
@@ -268,7 +277,13 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
  */
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
-    if (huart != rx_uart) return;
+    if (huart != rx_uart)
+    {
+#if !defined(MOTOR_MANAGER_SELFTEST) && !defined(MOTOR_MANAGER_SIMTEST)
+        Force6D_RxError(huart);
+#endif
+        return;
+    }
 
     /* 本工程采用IT收发，HAL的ORE分支只结束RX，不结束TX。
      * 不得在接收错误里推进tx_tail，否则会丢弃尚未发送的日志。

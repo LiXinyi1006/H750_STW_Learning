@@ -1,15 +1,17 @@
 # H750_STW_Learning
 
-STM32H750VBT6 电机控制学习与外骨骼执行层原型。最终面向搬运、行走助力；当前通过串口管理八台SIMPLE协议电机，并接入DM-IMU-L1验证单关节姿态到位置目标的映射。
+自研双向绳驱关节模块的台架工程。当前用 STW 8 驱动卷轮、M2006 4 调预紧、DM-IMU 测远端摆臂。先验证机构，再选定一个关节进行适配，长期目标是以自研机构驱动全身关节并实现协同控制。
 
-新会话入口：[AGENTS.md](AGENTS.md) → [HANDOFF.md](HANDOFF.md) → 本文 → 相关专题文档。
+先看 [当前交接](HANDOFF.md)。自己读代码从 [STATUS 8 和 POS 走读](docs/03_系统架构.md) 开始，实验原件、图与汇报见 [实验索引](experiments/README.md)。协作与文件路径约定见 [AGENTS.md](AGENTS.md)。
 
 ## 功能与状态
 
-- 双CAN、八节点、统一方向/减速比/软件零点/限位、非阻塞启停、批量位置目标：代码存在，历史提交和用户反馈记录台架验收。
+- 双 CAN、多节点配置、非阻塞启停及批量位置接口继续保留。八台 STW 的台架验证是历史版本的成果，现有默认配置为七台 STW 加一台 M2006。当前研究台架主要装 8 号和 4 号。
 - 串口中断收发、总线诊断、板载软件急停、主机链路看门狗及节点健康检查：代码存在；各项验证范围见进度与历史交付说明。
-- IMU数据解析、只读快照、CANRAW诊断、姿态预览及位置跟随：当前未提交代码。用户已反馈接收和预览正常；实际跟随完成情况待复核。
+- IMU数据解析、只读快照、CANRAW诊断、姿态预览及位置跟随已纳入历史提交；现场验证范围以HANDOFF和最新日志为准。
+- M2006+C610 ID4 已用来调预紧，当前按速度和点动时长操作。预紧位移、方向和停止的定量验收见 [开发进度](docs/06_开发进度.md)。
 - FF/TQ力矩探针：代码存在，力矩实际效果和人体助力未完成验收。
+- 同级 `H750_VariableStiffness` 是另一个预紧电机方案，使用 M3508+C620，且 IMU 总线安排不同。历史台架记录和构建物须和对应工程配对。
 
 ## 结构
 
@@ -17,19 +19,49 @@ STM32H750VBT6 电机控制学习与外骨骼执行层原型。最终面向搬运
 Core/                       CubeMX初始化、主入口与中断
 Drivers/                    HAL/CMSIS
 00ProjectRoot/0_BoardBSP/    CAN、UART、按键
-00ProjectRoot/1_Devices/     STW电机、DM_IMU协议
+00ProjectRoot/1_Devices/     STW、M2006、DM_IMU 协议
 00ProjectRoot/3_Algorithm/   MotionObserver
 00ProjectRoot/4_Application/ 管理、串口应用、IMU演示与跟随、自检
 00ProjectRoot/SimTest/       假CAN BSP和板上模拟测试
 cmake/                      工具链和生成构建配置
 docs/                       维护中的知识库
 experiments/                实验记录入口
+tools/research_app/         Python 桌面工作台
+tools/workbench/            历史浏览器工作台
+tests/                     电脑上运行的测试入口
 build/                      本地构建产物，不提交
 ```
 
 保留 `.ioc`、链接脚本、启动汇编、CMake配置和现有资料路径，不搬源码到新 `src/`。
 
 ## 环境与编译
+
+### Windows 电机实验工作台
+
+Windows 双击本机构建的 `build/ResearchAppPositionSpeed/H750-Research.exe`。选 COM 口连接，或先点「模拟实验」。程序使用 pyserial 直连，数据保留在本机。已连接时点「启用操作」，等待固件确认 2 秒主机失联保护。
+
+- 表格选中行决定当前控制对象；「绘图」列独立勾选多个电机。设备和限值由固件 `NODES` 提供。旧固件仍可读已有状态，STW 数值调速和编码器速度曲线需更新固件。
+- 手动调试支持位置滑条松手下发、数值输入和相对实际角度点动。连续调速用两端有正负号的滑条，输入与反馈统一为输出轴 RPM。STW 换向先给零速，等待实测速度回落。M2006 以速度指令启动 0.2–10 s 点动，调速不会延长点动期限，停止后查看实测速度。STW 限时力矩仍沿用 TQ，切换时会解除位置保持。
+- 点「开启 IMU」查看 Pitch、Roll、Yaw、三轴角速度和加速度。装在远端摆臂时选择对应姿态轴，必要时反向，在机械参考姿态点「设摆臂零点」。曲线显示摆臂相对角和驱动轴角度，记录按主机收到串口数据的时间对齐。
+- 「实验预设」支持选择 STW 节点，编排位置、保持时间、到位超时和重复次数。保存/打开预设使用 JSON。先让 STW 回到 IDLE 并设零，启用操作并校对目标和台架行程，再选择保存目录开始。固件 `PVEL <ID> <输出轴度每秒>` 使用驱动器梯形轨迹，实测到位并保持后上位机才进入下一步。完成后保持最后位置。所需反馈失鲜、到位超时或操作停止时会请求 IDLE 并记录确认结果。4 号丝杠预紧以手动设定，填写预紧备注。
+- 每次实验建立独立目录，保存 `recipe.json`、`samples.csv` 和 `run.json`，可以单独导出本轮图。实验流程使用新版 Debug 固件。
+- 在「手动调试 → 位置」设置位置速度，再点「使能 · 位置保持」。改速度前先停到 IDLE。8 号默认 22.5°/s，当前 Debug 固件回报上限 45°/s。「手动调试」和「实验预设」都可点「用上限」填入回报值。显示「兼容 22.5 °/s」时，核对板上 Debug 固件并重新连接。位置滑条按节点角度范围显示刻度。
+- 实时图保持 30 s 窗宽，每个子图有自己的时间刻度。底部时间条可以向左拖动回看，点「回到实时」继续跟随最新数据。回看期间仍继续收数。
+- 实时图可导出 PDF/SVG 矢量图、600 dpi PNG 和包含单位、来源、时间的 CSV。力矩采集沿用 TSTREAM，每次采集一个 STW 节点，实际回包依赖驱动器。关闭程序或停止后先核对 IDLE / 零电流回报；固件主机失联保护设置直到复位或手动更改。
+- 「开启六维力」采集 HKVL-75 主动上报六轴值。「六维力视图」同时显示卷轮/摆臂角、三轴力和三轴力矩。实验预设运行前打开采集，六轴会写进本轮 `samples.csv`。固件、接线和首轮状态检查见 [接线](docs/09_硬件接线与设备配置.md) 与 [串口指令](docs/10_串口指令与接口说明.md)。
+
+跨设备源码启动和打包（Python 3.12，先安装依赖）：
+
+```powershell
+python -m pip install -r tools/research_app/requirements.txt
+python tools/research_app/main.py
+python -m pip install pyinstaller==6.22.3
+python -m PyInstaller --onefile --windowed --name H750-Research --distpath build/ResearchAppPositionSpeed --workpath build/ResearchAppPositionSpeedPackage --specpath build tools/research_app/main.py
+```
+
+旧的浏览器双轴演示保留在 `tools/workbench/`。
+
+### STM32 固件
 
 需要CMake（工程最低3.22）、Ninja、`arm-none-eabi-gcc`；当前STM32Cube环境记录GCC 14.3.1+st.2、CMake 4.3.1+st.1。详细安装与迁移检查见 [08](docs/08_开发环境与跨设备恢复.md)。工具加入PATH后在根目录执行：
 
@@ -43,9 +75,9 @@ cmake --build --preset Debug
 ## 测试
 
 ```powershell
-cmake -S . -B build/SelfTest -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Debug -DMOTOR_MANAGER_SELFTEST=ON -DMOTOR_MANAGER_SIMTEST=OFF
+cmake -S . -B build/SelfTest -G Ninja '-DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake' -DCMAKE_BUILD_TYPE=Debug -DMOTOR_MANAGER_SELFTEST=ON -DMOTOR_MANAGER_SIMTEST=OFF
 cmake --build build/SelfTest
-cmake -S . -B build/SimTest -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Debug -DMOTOR_MANAGER_SELFTEST=OFF -DMOTOR_MANAGER_SIMTEST=ON
+cmake -S . -B build/SimTest -G Ninja '-DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake' -DCMAKE_BUILD_TYPE=Debug -DMOTOR_MANAGER_SELFTEST=OFF -DMOTOR_MANAGER_SIMTEST=ON
 cmake --build build/SimTest
 ```
 
@@ -56,7 +88,8 @@ cmake --build build/SimTest
 - [背景](docs/01_项目背景.md) / [目标与验收](docs/02_研究目标与验收标准.md)
 - [架构](docs/03_系统架构.md) / [技术路线](docs/04_技术路线.md)
 - [决策](docs/05_关键技术决策.md) / [进度](docs/06_开发进度.md) / [问题记录](docs/07_问题与解决记录.md)
+- [开发环境](docs/08_开发环境与跨设备恢复.md) / [接线](docs/09_硬件接线与设备配置.md) / [串口命令](docs/10_串口指令与接口说明.md)
 - [迁移检查报告](docs/11_迁移检查报告.md) / [实验索引](experiments/README.md)
-- [历史交付说明](DELIVERY-motor-config-and-start-timeout.md) / [学习记录](learnrecording.md)
+- [阶段交接归档](docs/archive/2026-11-27_阶段交接记录.md) / [历史交付说明](DELIVERY-motor-config-and-start-timeout.md) / [学习记录](learnrecording.md) / [更新记录](CHANGELOG.md)
 
-GitHub保存已提交文件与历史，不自动迁移完整聊天、本地依赖或未提交工作。远程已配置；私人仓库状态尚未核实。
+GitHub 基线包含固件、桌面上位机源码、依赖清单、测试和项目文档。在新设备按本页重新安装依赖并构建 EXE 与固件。原始实验数据、本地分析和其他工程副本按 [实验索引](experiments/README.md) 独立备份。

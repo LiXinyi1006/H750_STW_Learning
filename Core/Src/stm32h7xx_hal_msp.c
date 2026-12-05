@@ -75,6 +75,34 @@ void HAL_MspInit(void)
   /* USER CODE END MspInit 1 */
 }
 
+void HAL_ADC_MspInit(ADC_HandleTypeDef* hadc)
+{
+  if (hadc->Instance == ADC1)
+  {
+    RCC_PeriphCLKInitTypeDef clock = {0};
+    GPIO_InitTypeDef pins = {0};
+
+    /* HSI 64 MHz 走 CKPER，ADC 异步再除以 8，内核运行在 8 MHz。 */
+    clock.PeriphClockSelection = RCC_PERIPHCLK_ADC | RCC_PERIPHCLK_CKPER;
+    clock.AdcClockSelection = RCC_ADCCLKSOURCE_CLKP;
+    clock.CkperClockSelection = RCC_CLKPSOURCE_HSI;
+    if (HAL_RCCEx_PeriphCLKConfig(&clock) != HAL_OK)
+    {
+      Error_Handler();
+    }
+
+    __HAL_RCC_ADC12_CLK_ENABLE();
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    pins.Pin = GPIO_PIN_0 | GPIO_PIN_1;
+    pins.Mode = GPIO_MODE_ANALOG;
+    pins.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOA, &pins);
+
+    HAL_NVIC_SetPriority(ADC_IRQn, 7, 0);
+    HAL_NVIC_EnableIRQ(ADC_IRQn);
+  }
+}
+
 static uint32_t HAL_RCC_FDCAN_CLK_ENABLED=0;
 
 /**
@@ -265,6 +293,26 @@ void HAL_UART_MspInit(UART_HandleTypeDef* huart)
     /* USER CODE END USART1_MspInit 1 */
 
   }
+  else if (huart->Instance == USART2)
+  {
+    RCC_PeriphCLKInitTypeDef clock = {0};
+    clock.PeriphClockSelection = RCC_PERIPHCLK_USART2;
+    clock.Usart234578ClockSelection = RCC_USART234578CLKSOURCE_D2PCLK1;
+    if (HAL_RCCEx_PeriphCLKConfig(&clock) != HAL_OK)
+    {
+      Error_Handler();
+    }
+    __HAL_RCC_USART2_CLK_ENABLE();
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    GPIO_InitStruct.Pin = GPIO_PIN_2 | GPIO_PIN_3;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    GPIO_InitStruct.Alternate = GPIO_AF7_USART2;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+    HAL_NVIC_SetPriority(USART2_IRQn, 6, 0);
+    HAL_NVIC_EnableIRQ(USART2_IRQn);
+  }
 
 }
 
@@ -295,6 +343,12 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* huart)
     /* USER CODE BEGIN USART1_MspDeInit 1 */
 
     /* USER CODE END USART1_MspDeInit 1 */
+  }
+  else if (huart->Instance == USART2)
+  {
+    HAL_NVIC_DisableIRQ(USART2_IRQn);
+    __HAL_RCC_USART2_CLK_DISABLE();
+    HAL_GPIO_DeInit(GPIOA, GPIO_PIN_2 | GPIO_PIN_3);
   }
 
 }

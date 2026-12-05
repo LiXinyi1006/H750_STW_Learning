@@ -11,6 +11,8 @@
  * 角度限位±30°在2026-09-21按现场意见放宽到±45°。这个值同时是位置目标的
  * 检查边界和速度模式越限保护的触发阈值（见motor_manager.c的SpeedRunTripsLimit），
  * 两边共用同一处配置，不会各说各话。
+ * 2026-11-12为台架跟随只调整节点8到±360°；节点1–7仍为±45°。
+ * 2026-11-20移除STW节点4，由CAN1的M2006+C610 ID4替代（独立协议模块）。
  *
  * **这次两台的CAN总线互换了**：原来节点8在FDCAN1、节点1在FDCAN2，
  * 按新分配变成了节点1在FDCAN1、节点8在FDCAN2。接线不跟着改的话，
@@ -62,16 +64,6 @@ const MotorConfig g_motor_config[MOTOR_CONFIG_DEFAULT_COUNT] = {
         .max_angle_deg     = 45.0f,
         .max_velocity_rev_s = 3.0f
     },
-    {
-        /* 节点4：预留，未确认是否已接线 */
-        .node_id           = 4U,
-        .bus_index         = 0U,
-        .gear_ratio        = 8.0f,
-        .direction         = 1.0f,
-        .min_angle_deg     = -45.0f,
-        .max_angle_deg     = 45.0f,
-        .max_velocity_rev_s = 3.0f
-    },
 
     /* ---- FDCAN2：节点5–8 ---- */
     {
@@ -110,8 +102,9 @@ const MotorConfig g_motor_config[MOTOR_CONFIG_DEFAULT_COUNT] = {
         .bus_index         = 1U,
         .gear_ratio        = 8.0f,
         .direction         = 1.0f,
-        .min_angle_deg     = -45.0f,
-        .max_angle_deg     = 45.0f,
+        /* 输出轴相对软件零点的角度范围；位置、速度和力矩保护共用。 */
+        .min_angle_deg     = -360.0f,
+        .max_angle_deg     = 360.0f,
         .max_velocity_rev_s = 3.0f
     }
 };

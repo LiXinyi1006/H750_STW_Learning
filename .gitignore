@@ -20,6 +20,9 @@ CMakeUserPresets.json
 CMakeCache.txt
 CMakeFiles/
 compile_commands.json
+.venv/
+__pycache__/
+*.py[cod]
 
 # 本地临时与系统文件；实验日志、图片、手册不统一忽略。
 *.tmp

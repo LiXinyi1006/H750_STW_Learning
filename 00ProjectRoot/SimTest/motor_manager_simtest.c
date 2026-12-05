@@ -3801,7 +3801,15 @@ static void TestImuFollow(FDCAN_HandleTypeDef *can1, FDCAN_HandleTypeDef *can2)
 
     /* 姿态源接上。**Init只是接线，不是启动**：没有任何"上电自动跟随"的路径。 */
     SimCan_ClearLog();
-    ImuFollow_Init(NULL, FakeAttitude, NULL);
+    /* 固定本组映射与限幅用例的参数，不随台架默认参数变化。
+     * 其余字段用默认值，仍验证同一套限速、超时和停止逻辑。 */
+    const ImuFollow_Config follow_test_config = {
+        .gain = 0.5f,
+        .offset_limit_deg = 15.0f,
+        .still_deg_s = IMU_FOLLOW_DEFAULT_STILL_DEG_S,
+        .deadband_deg = IMU_FOLLOW_DEFAULT_DEADBAND_DEG
+    };
+    ImuFollow_Init(&follow_test_config, FakeAttitude, NULL);
     ImuFollow_SetOutput(NULL);
 
     Report("S19.4 init does not start following", ImuFollow_IsActive(), 0);

@@ -78,7 +78,7 @@
 /* 打印周期，5Hz。与采样频率无关：100Hz上报时每20帧才打印一次。
  * 打得太快会把串口占满，而串口输出本身是阻塞排队的中断开销。
  */
-#define IMU_STREAM_PERIOD_MS 1000U
+#define IMU_STREAM_PERIOD_MS 200U
 
 static DM_IMU imu;
 static uint8_t stream_on;

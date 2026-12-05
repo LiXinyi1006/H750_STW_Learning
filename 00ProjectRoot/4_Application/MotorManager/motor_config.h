@@ -86,8 +86,9 @@ MotorConfig_Error MotorConfig_Validate(const MotorConfig *configs,
                                        uint8_t count,
                                        uint8_t *out_index);
 
-/* 默认配置表：节点1–4在FDCAN1、节点5–8在FDCAN2，减速比8、方向正向、
- * 位置目标±45°、速度上限3转/秒。
+/* 默认STW表：节点1–3在FDCAN1、节点5–8在FDCAN2，减速比8、方向正向。
+ * 节点1–3/5–7目标±45°，节点8目标±360°；速度上限3转/秒。
+ * 2026-11-20从本表移除节点4，CAN1上的C610 ID4由M2006应用单独管理。
  * 角度限位同时是位置目标的拒绝边界和速度模式越限保护的触发阈值，
  * 改这一个值两处一起生效。
  *
@@ -95,12 +96,13 @@ MotorConfig_Error MotorConfig_Validate(const MotorConfig *configs,
  * 注意这次两台的**总线都变了**：节点8由FDCAN1改到FDCAN2、
  * 节点1由FDCAN2改到FDCAN1，接线要跟着改，否则已有的两台会直接显示离线。
  *
- * 表里8条不都代表已接的电机。没接的节点没有心跳、状态一直是离线，
+ * 表项不都代表已接的电机。没接的节点没有心跳、状态一直是离线，
  * 这是预期的；方向那几台也还没在真机上确认过，接上后要逐台核对。
  */
 extern const MotorConfig g_motor_config[];
 
 /* 默认配置表的条目数 */
-#define MOTOR_CONFIG_DEFAULT_COUNT 8U
+/* 七台STW；M2006+C610 ID4由独立模块管理，不伪装成STW位置节点。 */
+#define MOTOR_CONFIG_DEFAULT_COUNT 7U
 
 #endif

@@ -37,6 +37,14 @@ add_executable(${CMAKE_PROJECT_NAME})
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
 
+# Keep the STM32H750's 128 KiB Flash budget when adding the ADC HAL in Debug.
+# Optimise the ADC driver only, so existing application code remains easy to step through.
+set_property(SOURCE
+    "${CMAKE_CURRENT_SOURCE_DIR}/Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_adc.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_adc_ex.c"
+    TARGET_DIRECTORY STM32_Drivers APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-Os>"
+)
+
 # Link directories setup
 target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined library search paths
@@ -66,6 +74,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # IMU设备层只依赖板级CAN帧类型，不依赖任何电机代码，所以放在公共列表里：
     # 三个应用入口（含SimTest）都能直接调用它做解析用例。
     00ProjectRoot/1_Devices/DM_IMU/dm_imu.c
+    00ProjectRoot/1_Devices/M2006/m2006.c
     00ProjectRoot/4_Application/MotorManager/motor_config.c
     00ProjectRoot/4_Application/MotorManager/motor_manager.c
     # IMU位置跟随：只依赖管理层和数学库，不认识串口也不认识板级CAN，
@@ -84,6 +93,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     00ProjectRoot/0_BoardBSP/Key
     00ProjectRoot/1_Devices/STW_Motor
     00ProjectRoot/1_Devices/DM_IMU
+    00ProjectRoot/1_Devices/M2006
     00ProjectRoot/4_Application/MotorManager
     00ProjectRoot/4_Application/ImuFollow
 )
@@ -133,11 +143,19 @@ else()
     target_sources(${CMAKE_PROJECT_NAME} PRIVATE
         00ProjectRoot/4_Application/MotorTest/motor_test.c
         00ProjectRoot/4_Application/ImuDemo/imu_demo.c
+        00ProjectRoot/4_Application/M2006/m2006_app.c
+        00ProjectRoot/4_Application/Force6D/force6d.c
+        00ProjectRoot/4_Application/SpringDisplacement/spring_displacement.c
+        00ProjectRoot/1_Devices/HKVL75/hkvl75.c
         00ProjectRoot/3_Algorithm/MotionObserver/motion_observer.c
     )
     target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
         00ProjectRoot/4_Application/MotorTest
         00ProjectRoot/4_Application/ImuDemo
+        00ProjectRoot/4_Application/M2006
+        00ProjectRoot/4_Application/Force6D
+        00ProjectRoot/4_Application/SpringDisplacement
+        00ProjectRoot/1_Devices/HKVL75
         00ProjectRoot/3_Algorithm/MotionObserver
     )
 endif()

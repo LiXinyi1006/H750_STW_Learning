@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>H750 双轴台架</title>
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.mjs"></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="./" aria-label="H750 双轴台架">
+      <svg viewBox="0 0 28 28" fill="none" aria-hidden="true"><path d="M3 15h5l3-7 5 13 3-7h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>H750 <strong>双轴台架</strong></span>
+    </a>
+    <div class="top-actions">
+      <span class="badge" id="link" role="status">未连接</span>
+      <button id="demo">模拟演示</button>
+      <button id="connect" class="primary">连接串口</button>
+      <button id="stop-all" class="danger" disabled>全部停止</button>
+    </div>
+  </header>
+  <main>
+    <div class="session">
+      <div>
+        <h1>关节与预紧控制</h1>
+        <p id="notice" role="status">连接 H750 的调试串口，或先用模拟演示熟悉操作。</p>
+      </div>
+      <div class="session-action">
+        <span id="wd" class="muted">失联保护待查询</span>
+        <button id="arm" disabled>启用台架控制</button>
+      </div>
+    </div>
+    <div class="workspace">
+      <aside class="controls" aria-label="电机控制">
+        <section class="panel axis">
+          <header><div class="channel"><span class="node blue">08</span><div><h2>关节主驱动</h2><small>STW · CAN2</small></div></div><span id="stw-link" class="badge">待反馈</span></header>
+          <div class="readout"><span id="angle">—</span><span class="unit">°</span></div>
+          <div class="caption">电机输出轴角度 <span id="stw-state">等待状态</span></div>
+          <div class="pair">
+            <button id="zero" disabled>设软件零点</button>
+            <button id="hold" disabled>位置保持</button>
+          </div>
+          <label for="angle-input">目标角度 <small>相对软件零点</small></label>
+          <div class="input-row">
+            <div class="input-unit"><input id="angle-input" type="number" value="0" min="-360" max="360" step="any" inputmode="decimal"><span>°</span></div>
+            <button id="move" class="primary" disabled>转到角度</button>
+          </div>
+          <button id="release" class="sub-stop" disabled>释放主驱动</button>
+        </section>
+        <section class="panel axis">
+          <header><div class="channel"><span class="node amber">04</span><div><h2>丝杠预紧驱动</h2><small>M2006 · CAN1</small></div></div><span id="m-link" class="badge">待反馈</span></header>
+          <div class="readout"><span id="rpm">—</span><span class="unit">RPM</span></div>
+          <div class="caption">减速器输出轴实测转速 <span id="m-state">等待状态</span></div>
+          <label for="rpm-input">调整速度 <small>输出轴 RPM</small></label>
+          <div class="input-unit"><input id="rpm-input" type="number" value="5" min="0.1" max="100" step="any" inputmode="decimal"><span>RPM</span></div>
+          <div class="pair">
+            <button id="forward" disabled>正向点动 ↻</button>
+            <button id="reverse" disabled>反向点动 ↺</button>
+          </div>
+          <p class="caption jog-note">每次点动约 0.5 秒，再请求零电流</p>
+          <button id="m-stop" class="sub-stop" disabled>停止预紧 · 请求零电流</button>
+        </section>
+      </aside>
+      <section class="panel telemetry" aria-labelledby="telemetry-title">
+        <header class="telemetry-header">
+          <div><h2 id="telemetry-title">实时曲线</h2><small>最近 30 秒</small></div>
+          <div class="plot-actions">
+            <button id="torque" disabled>开启力矩采集</button>
+            <button id="export" disabled>导出 CSV</button>
+          </div>
+        </header>
+        <article class="plot">
+          <div class="plot-header"><h3><span class="channel-num">08</span> 输出轴角度</h3><span class="legend"><i class="blue-dot"></i> 实际 <i class="gray-dot"></i> 目标</span></div>
+          <canvas id="angle-chart" aria-label="电机八号输出轴角度曲线"></canvas>
+          <p id="angle-empty" class="empty">等待设零后的有效角度</p>
+        </article>
+        <article class="plot">
+          <div class="plot-header"><h3><span class="channel-num">08</span> 驱动器力矩 <small>N·m</small></h3><span class="legend"><i class="green-dot"></i> 反馈 <i class="gray-dot"></i> 目标</span></div>
+          <canvas id="torque-chart" aria-label="电机八号驱动器力矩曲线"></canvas>
+          <p id="torque-empty" class="empty">开启力矩采集后等待驱动器回包</p>
+          <p id="torque-note" class="plot-note">驱动器报告值 · 远端关节外力矩需独立测量</p>
+        </article>
+        <article class="plot">
+          <div class="plot-header"><h3><span class="channel-num amber-text">04</span> 输出轴转速 <small>RPM</small></h3><span class="legend"><i class="amber-dot"></i> 实测 <i class="gray-dot"></i> 目标</span></div>
+          <canvas id="rpm-chart" aria-label="四号M2006输出转速曲线"></canvas>
+          <p id="rpm-empty" class="empty">等待 M2006 的有效转速</p>
+        </article>
+      </section>
+    </div>
+    <section class="panel events" aria-labelledby="events-title">
+      <header><h2 id="events-title">连接与控制事件</h2><span class="muted">115200 · 8N1</span></header>
+      <ol id="events" aria-label="最近的事件"></ol>
+    </section>
+  </main>
+</body>
+</html>

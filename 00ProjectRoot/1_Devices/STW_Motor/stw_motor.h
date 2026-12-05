@@ -12,6 +12,7 @@
 #define STW_CMD_SET_MODE           0x0BU
 #define STW_CMD_SET_VELOCITY       0x0DU
 #define STW_CMD_CLEAR_ERRORS       0x18U
+#define STW_CMD_GET_TORQUES        0x1CU
 #define STW_STATE_IDLE             1U
 #define STW_STATE_CLOSED_LOOP      8U
 /* 设置位置目标，位置单位为电机轴转数 */
@@ -52,6 +53,17 @@
 #define STW_TORQUE_FF_MAX_NM       32.767f  /* 手册给的量程上界 */
 #define STW_TORQUE_FF_MAX_MILLI_NM  32767   /* 同一上界，换算后的整数形式 */
 
+/* SIMPLE 0x1C 两个字段均以N·m报告。保留驱动器原始符号与量级，
+ * 输出轴/转子侧归属需实机核实，不能乘减速比当成外部关节力矩。 */
+typedef struct
+{
+    float setpoint_nm;
+    float feedback_nm;
+    uint32_t tick_ms;
+    uint32_t sequence;
+    uint8_t valid;
+} STW_TorqueFeedback;
+
 typedef struct
 {
     uint8_t node_id;
@@ -68,13 +80,15 @@ typedef struct
     uint8_t heartbeat_flags;
     uint8_t heartbeat_valid;
     uint32_t heartbeat_tick;
+    STW_TorqueFeedback drive_torque;
 } Motor_t;
 
 typedef enum
 {
     STW_RX_IGNORED = 0,
     STW_RX_HEARTBEAT,
-    STW_RX_POSITION
+    STW_RX_POSITION,
+    STW_RX_TORQUE
 } STW_RxResult;
 
 HAL_StatusTypeDef Motor_SetAxisState(FDCAN_HandleTypeDef *can, uint8_t node_id, uint32_t state);
@@ -149,6 +163,8 @@ HAL_StatusTypeDef Motor_SetLimits(
     float current_lim_a);
 
 STW_RxResult Motor_ParseFrame(Motor_t *motor, const BSP_CAN_Frame *frame, uint32_t now);
+/* 只发Get_Torques远程请求，由同一CAN接收入口读取响应。 */
+HAL_StatusTypeDef Motor_RequestDriveTorque(FDCAN_HandleTypeDef *can, uint8_t node_id);
 
 /* 以下接口每次只发送一帧，不主动等待。
  * 帧与帧之间的时序由应用层负责。
