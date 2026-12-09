@@ -112,6 +112,8 @@ option(MOTOR_MANAGER_SELFTEST
        "Build the MotorManager direct-call selftest instead of the serial app"
        OFF)
 
+option(BENCH_LCD_ENABLED "Show the read-only dashboard on the WeAct ST7735" ON)
+
 # 两个测试构建都替换应用入口，同时打开会互相覆盖，直接拒绝。
 # 模拟测试还必须换掉板级CAN，更不能和真实固件混编。
 if(MOTOR_MANAGER_SELFTEST AND MOTOR_MANAGER_SIMTEST)
@@ -145,8 +147,10 @@ else()
         00ProjectRoot/4_Application/ImuDemo/imu_demo.c
         00ProjectRoot/4_Application/M2006/m2006_app.c
         00ProjectRoot/4_Application/Force6D/force6d.c
+        00ProjectRoot/4_Application/RingForce/ring_force.c
         00ProjectRoot/4_Application/SpringDisplacement/spring_displacement.c
         00ProjectRoot/1_Devices/HKVL75/hkvl75.c
+        00ProjectRoot/1_Devices/RingForce/ring_force_protocol.c
         00ProjectRoot/3_Algorithm/MotionObserver/motion_observer.c
     )
     target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
@@ -154,10 +158,44 @@ else()
         00ProjectRoot/4_Application/ImuDemo
         00ProjectRoot/4_Application/M2006
         00ProjectRoot/4_Application/Force6D
+        00ProjectRoot/4_Application/RingForce
         00ProjectRoot/4_Application/SpringDisplacement
         00ProjectRoot/1_Devices/HKVL75
+        00ProjectRoot/1_Devices/RingForce
         00ProjectRoot/3_Algorithm/MotionObserver
     )
+
+    # Fit diagnostic commands and sensors in the H750's 128 KiB flash.
+    set_property(SOURCE
+        00ProjectRoot/4_Application/MotorTest/motor_test.c
+        00ProjectRoot/4_Application/RingForce/ring_force.c
+        00ProjectRoot/1_Devices/RingForce/ring_force_protocol.c
+        APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-Os>"
+    )
+
+    if(BENCH_LCD_ENABLED)
+        target_sources(${CMAKE_PROJECT_NAME} PRIVATE
+            00ProjectRoot/0_BoardBSP/LCD/bsp_lcd.c
+            00ProjectRoot/4_Application/LcdDashboard/lcd_dashboard.c
+            Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_spi.c
+        )
+        target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
+            00ProjectRoot/0_BoardBSP/LCD
+            00ProjectRoot/4_Application/LcdDashboard
+        )
+        target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
+            BENCH_LCD_ENABLED=1
+            HAL_SPI_MODULE_ENABLED
+        )
+        # LCD and the serial front end share the H750's 128 KiB budget.
+        # Keep the underlying control modules at their normal Debug setting.
+        set_property(SOURCE
+            00ProjectRoot/0_BoardBSP/LCD/bsp_lcd.c
+            00ProjectRoot/4_Application/LcdDashboard/lcd_dashboard.c
+            Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_spi.c
+            APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-Os>"
+        )
+    endif()
 endif()
 
 # Add project symbols (macros)

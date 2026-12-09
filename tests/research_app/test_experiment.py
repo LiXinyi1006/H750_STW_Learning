@@ -87,6 +87,117 @@ class WorkbenchTest(unittest.TestCase):
         self.assertEqual(s.rows[-1]["force_fresh"], 0)
         self.assertNotIn("fx", s.rows[-1])
 
+    def test_cable_units_staleness_and_stream_control(self):
+        s = self.session
+        line = "RING fresh=1 seq=42 t_ms=1000 ch1_raw=1000 ch2_raw=-500"
+        s.receive(line)
+        self.assertFalse(s.cable_is_fresh())
+        s.toggle_cable()
+        self.assertEqual(self.sent[-1], "RING STREAM ON")
+        s.receive("RING STREAM ON")
+        s.receive(line)
+        self.assertTrue(s.cable_is_fresh())
+        self.assertAlmostEqual(s.cable["cable_left_n"], 9.80665)
+        self.assertAlmostEqual(s.cable["cable_right_n"], -4.903325)
+        self.assertEqual(s.rows[-1]["cable_tick"], 1000)
+        before = len(s.rows)
+        s.receive(line)
+        self.assertEqual(len(s.rows), before)
+
+        s.receive("RING fresh=0")
+        self.assertFalse(s.cable_is_fresh())
+        self.assertEqual(s.rows[-1]["cable_fresh"], 0)
+        self.assertNotIn("cable_left_n", s.rows[-1])
+        s.receive("RING fresh=1 seq=43 t_ms=1100 ch1_raw=2000 ch2_raw=1")
+        self.assertTrue(s.cable_is_fresh())
+        self.now += .6
+        s.poll(8)
+        self.assertFalse(s.cable_is_fresh())
+        self.assertEqual(s.rows[-1]["cable_fresh"], 0)
+        s.receive("RING fresh=1 seq=44 t_ms=1200 ch1_raw=2000")
+        self.assertFalse(s.cable_is_fresh())
+        s.toggle_cable()
+        self.assertEqual(self.sent[-1], "RING STREAM OFF")
+        s.receive("RING STREAM OFF")
+        s.receive(line)
+        self.assertFalse(s.cable_is_fresh())
+
+    def test_left_and_right_cable_samples_in_experiment(self):
+        s = self.session
+        s.toggle_cable()
+        self.pump(.3)
+        self.assertTrue(s.cable_is_fresh())
+        s.start_experiment(Recipe(8, 5, .5, 1, (Step(2, .5, 8),)))
+        self.pump(5)
+        self.assertEqual(s.experiment.result, "completed")
+        rows = [row for row in s.experiment.rows if row.get("cable_fresh") == 1]
+        self.assertGreater(len(rows), 1)
+        self.assertTrue(all(row["node"] is None and "cable_tick" in row for row in rows))
+        self.assertTrue(all(row["cable_left_n"] > 0 and row["cable_right_n"] > 0 for row in rows))
+
+    def test_displacement_reference_and_partial_calibration(self):
+        s = self.session
+        s.toggle_displacement()
+        self.pump(.2)
+        self.assertTrue(s.displacement_is_fresh())
+        self.assertIsNone(s.displacement["disp_left_mm"])
+        with self.assertRaisesRegex(ValueError, "先在机械"):
+            s.set_displacement_reference("LEFT", 4)
+        s.set_displacement_reference()
+        self.pump(.35)
+        self.assertEqual(s.displacement["disp_zero"], 1)
+        s.set_displacement_reference("LEFT", 4)
+        self.assertEqual(self.sent[-1], "DISP CAL RIGHT 4")
+        self.pump(.1)
+        self.assertEqual(s.displacement_notice, "左侧标定成功")
+        self.assertIsNotNone(s.displacement["disp_left_mm"])
+        self.assertIsNone(s.displacement["disp_right_mm"])
+        s.set_displacement_reference("RIGHT", 4)
+        self.assertEqual(self.sent[-1], "DISP CAL LEFT 4")
+        self.pump(.12)
+        self.assertEqual(s.displacement_notice, "右侧标定成功")
+        self.assertIsNotNone(s.displacement["disp_right_mm"])
+        self.demo.disp_stream = False
+        self.pump(.55)
+        self.assertFalse(s.displacement_is_fresh())
+        unavailable = [row for row in s.rows if row.get("disp_fresh") == 0]
+        self.assertTrue(unavailable)
+        self.assertNotIn("disp_left_mm", unavailable[-1])
+        s.receive("BUILD SIM")
+        self.assertFalse(s.displacement_stream)
+
+    def test_displacement_records_adc_and_mm_during_position_experiment(self):
+        s = self.session
+        s.receive("DISP STREAM ON")
+        s.start_experiment(Recipe(8, 5, .5, 1, (Step(2, .5, 8),)))
+        line = ("DISP fresh=1 seq=32 t_ms=1630 left_raw=100 right_raw=3900 "
+                "left_mm=1.500 right_mm=-2.250 zero=1 errors=0 stream=ON")
+        s.receive(line)
+        s.receive(line)
+        rows = [row for row in s.experiment.rows if row.get("disp_fresh") == 1]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["disp_left_mm"], rows[0]["disp_right_mm"]), (-2.25, 1.5))
+        self.assertEqual((rows[0]["disp_left_raw"], rows[0]["disp_right_raw"]), (3900, 100))
+        self.assertEqual(rows[0]["disp_tick"], 1630)
+        with self.assertRaisesRegex(ValueError, "停止电机"):
+            s.set_displacement_reference()
+        s.receive("DISP fresh=0 state=ADC_PAIR_ERROR")
+        self.assertFalse(s.displacement_is_fresh())
+        self.assertEqual(s.experiment.rows[-1]["disp_fresh"], 0)
+
+    def test_reserved_modes_do_not_start_motor(self):
+        data = {"version": 1, "node": 8, "speed": 5, "tolerance": .5, "repeats": 1,
+                "steps": [{"angle": 5, "dwell": 1, "timeout": 5}]}
+        self.assertEqual(Recipe.read(data).mode, "position")
+        before = len(self.sent)
+        for mode in ("torque", "mit"):
+            with self.subTest(mode=mode):
+                with self.assertRaises(ValueError):
+                    Recipe.read({**data, "mode": mode})
+                with self.assertRaises(ValueError):
+                    self.session.start_experiment(Recipe(8, 5, .5, 1, (Step(2, .5, 8),), mode=mode))
+        self.assertEqual(len(self.sent), before)
+
     def test_target_ack_without_motion_times_out(self):
         self.session.start_experiment(Recipe(8, .2, .1, 2, (Step(5, .4, 1), Step(0, .4, 5))))
         self.pump(4)

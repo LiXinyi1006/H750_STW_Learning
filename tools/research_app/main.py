@@ -13,10 +13,11 @@ from serial import Serial, SerialException
 from serial.tools import list_ports
 
 from demo import Demo
-from figures import FORCE_METRICS, IMU_METRIC, LIVE_TICK_S, LIVE_WINDOW_S, METRICS, STYLE, draw, export_csv, export_figure, time_window
+from figures import LIVE_TICK_S, LIVE_WINDOW_S, STYLE, draw, export_csv, export_figure, time_window
 from protocol import LineReader, default_devices, finite
 from recipe_pane import RecipePane
 from session import M2006_JOG_MAX_S, M2006_JOG_MIN_S, Session
+from signal_pane import SignalPane
 
 
 class SerialLink:
@@ -45,8 +46,8 @@ class Workbench:
     def __init__(self, root):
         self.root = root
         root.title("H750 电机实验工作台")
-        root.geometry("1320x890")
-        root.minsize(1000, 735)
+        root.geometry("1350x880")
+        root.minsize(1030, 750)
         self.link = None
         self.session = None
         self.selected = 8
@@ -79,14 +80,9 @@ class Workbench:
         self.feedback = tk.StringVar(value="尚无反馈")
         self.link_text = tk.StringVar(value="未连接")
         self.control_note = tk.StringVar()
-        self.stream_text = tk.StringVar(value="采集所选 STW 力矩")
-        self.imu_text = tk.StringVar(value="开启 IMU")
-        self.imu_values = tk.StringVar(value="IMU 等待采集")
-        self.force_text = tk.StringVar(value="开启六维力")
-        self.force_values = tk.StringVar(value="六维力等待采集")
-        self.force_view = tk.BooleanVar()
-        self.imu_axis = tk.StringVar(value="Pitch")
-        self.imu_reverse = tk.BooleanVar()
+        self.devices_open = tk.BooleanVar(value=False)
+        self.device_summary = tk.StringVar()
+        self.device_toggle = tk.StringVar(value="展开设备列表")
         style = ttk.Style(root)
         style.theme_use("clam")
         root.configure(bg="#f4f2ed")
@@ -98,6 +94,19 @@ class Workbench:
         style.configure("TButton", padding=(9, 5), background="#e6e1d7", foreground="#302820")
         style.map("TButton", background=[("active", "#dbd4c6")])
         style.configure("Stop.TButton", foreground="#742820")
+        style.configure("Compact.TButton", padding=(6, 3))
+        style.configure("Active.TButton", padding=(6, 3), background="#d7dfcf", foreground="#263b2d")
+        style.map("Active.TButton", background=[("active", "#c5d2bc")])
+        style.configure("Primary.TButton", background="#36453b", foreground="#fffef8")
+        style.map("Primary.TButton", background=[("active", "#495c50"), ("disabled", "#e6e1d7")],
+                  foreground=[("disabled", "#777268")])
+        style.configure("Card.TFrame", background="#ebe8df")
+        style.configure("Readout.TLabel", background="#ebe8df", font=("Microsoft YaHei UI", 9))
+        style.configure("Panel.TLabelframe", background="#f4f2ed", bordercolor="#d2cdc0")
+        style.configure("Panel.TLabelframe.Label", background="#f4f2ed", foreground="#3f473e")
+        style.configure("Horizontal.TProgressbar", background="#526348", troughcolor="#ded8cc")
+        style.configure("TNotebook", background="#f4f2ed", bordercolor="#d2cdc0")
+        style.map("TNotebook.Tab", background=[("selected", "#f9f7f1")])
         style.configure("Treeview", rowheight=26, background="#fbfaf7", fieldbackground="#fbfaf7", foreground="#2a2825")
         style.map("Treeview", background=[("selected", "#ded8cc")], foreground=[("selected", "#211f19")])
         style.configure("Treeview.Heading", background="#e7e2d8", foreground="#302b25")
@@ -131,29 +140,37 @@ class Workbench:
 
         body = ttk.Frame(outer)
         body.pack(expand=True, fill="both")
-        left = ttk.Frame(body, width=430)
+        left = ttk.Frame(body, width=405)
         left.pack(side="left", fill="y", padx=(0, 12))
-        ttk.Label(left, text="电机列表", style="Subhead.TLabel").pack(anchor="w")
-        device_list = ttk.Frame(left)
-        device_list.pack(fill="x", pady=(4, 0))
-        self.tree = ttk.Treeview(device_list, columns=("plot", "type", "bus", "status"), height=8, selectmode="browse")
+        left.pack_propagate(False)
+        device_heading = ttk.Frame(left)
+        device_heading.pack(fill="x", pady=(0, 6))
+        ttk.Label(device_heading, textvariable=self.device_summary, style="Subhead.TLabel").pack(side="left")
+        ttk.Button(device_heading, textvariable=self.device_toggle, command=self.toggle_devices,
+                   style="Compact.TButton").pack(side="right", padx=(8, 0))
+        self.device_list = ttk.Frame(left)
+        self.device_controls = left
+        device_table = ttk.Frame(self.device_list)
+        device_table.pack(fill="x")
+        self.tree = ttk.Treeview(device_table, columns=("plot", "type", "bus", "status"), height=5, selectmode="browse")
         for col, label, width in (("#0", "编号", 51), ("plot", "绘图", 52), ("type", "类型", 77),
                                   ("bus", "总线", 58), ("status", "状态", 119)):
             self.tree.heading(col, text=label)
-            self.tree.column(col, width=width, minwidth=width, stretch=False, anchor="center")
-        device_scroll = ttk.Scrollbar(device_list, orient="vertical", command=self.tree.yview)
+            self.tree.column(col, width=width, minwidth=width, stretch=col == "status", anchor="center")
+        device_scroll = ttk.Scrollbar(device_table, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=device_scroll.set)
         device_scroll.pack(side="right", fill="y")
         self.tree.pack(side="left", fill="x", expand=True)
         self.tree.bind("<Button-1>", self.click_plot)
         self.tree.bind("<<TreeviewSelect>>", self.choose)
-        ttk.Label(left, text="点行切换控制对象；点「绘图」勾选曲线。").pack(anchor="w", pady=(4, 8))
-        tabs = ttk.Notebook(left)
-        tabs.pack(fill="both", expand=True)
-        manual = ttk.Frame(tabs, padding=6)
-        tabs.add(manual, text="手动调试")
-        self.recipes = RecipePane(tabs, self)
-        tabs.add(self.recipes.frame, text="实验预设")
+        ttk.Label(self.device_list, text="点行切换电机，点「绘图」选择曲线。").pack(anchor="w", pady=(2, 5))
+        self.tabs = ttk.Notebook(left)
+        self.tabs.pack(fill="both", expand=True)
+        manual = ttk.Frame(self.tabs, padding=8)
+        self.tabs.add(manual, text="手动调试")
+        self.recipes = RecipePane(self.tabs, self)
+        self.tabs.add(self.recipes.frame, text="实验预设")
+        self.tabs.bind("<<NotebookTabChanged>>", lambda _: self.resize_device_list())
         left = manual
         ttk.Label(left, textvariable=self.device_title, style="Subhead.TLabel").pack(anchor="w")
         ttk.Label(left, textvariable=self.feedback, wraplength=360, justify="left").pack(anchor="w", pady=(4, 6))
@@ -212,51 +229,24 @@ class Workbench:
         self.axis_stop.pack(side="left", expand=True, fill="x")
         right = ttk.Frame(body)
         right.pack(side="left", fill="both", expand=True)
-        heading = ttk.Frame(right)
-        heading.pack(fill="x")
-        ttk.Label(heading, text="信号记录", style="Subhead.TLabel").pack(side="left")
-        less = ttk.Frame(heading)
-        less.pack(side="right")
-        self.stream_btn = ttk.Button(less, textvariable=self.stream_text, command=self.toggle_stream)
-        self.stream_btn.pack(side="left", padx=3)
-        self.figure_btn = ttk.Button(less, text="导出图", command=self.save_figure)
-        self.figure_btn.pack(side="left", padx=3)
-        self.csv_btn = ttk.Button(less, text="导出 CSV", command=self.save_csv)
-        self.csv_btn.pack(side="left", padx=3)
-        imu_controls = ttk.Frame(right)
-        imu_controls.pack(fill="x", pady=(5, 0))
-        self.imu_button = ttk.Button(imu_controls, textvariable=self.imu_text, command=lambda: self.run("toggle_imu"))
-        self.imu_button.pack(side="left")
-        self.imu_axis_box = ttk.Combobox(imu_controls, values=("Pitch", "Roll", "Yaw"), width=6,
-                                         state="readonly", textvariable=self.imu_axis)
-        self.imu_axis_box.pack(side="left", padx=4)
-        self.imu_axis_box.bind("<<ComboboxSelected>>", lambda _: self.set_imu_axis())
-        self.imu_sign = ttk.Checkbutton(imu_controls, text="反向", variable=self.imu_reverse, command=self.set_imu_axis)
-        self.imu_sign.pack(side="left")
-        self.imu_zero = ttk.Button(imu_controls, text="设摆臂零点", command=lambda: self.run("imu_zero"))
-        self.imu_zero.pack(side="left", padx=4)
-        ttk.Label(right, textvariable=self.imu_values, justify="left").pack(anchor="w", pady=(3, 0))
-        force_controls = ttk.Frame(right)
-        force_controls.pack(fill="x", pady=(4, 0))
-        self.force_button = ttk.Button(force_controls, textvariable=self.force_text, command=self.toggle_force)
-        self.force_button.pack(side="left")
-        ttk.Checkbutton(force_controls, text="六维力视图", variable=self.force_view,
-                        command=self.change_force_view).pack(side="left", padx=4)
-        ttk.Label(right, textvariable=self.force_values).pack(anchor="w")
+        self.signals = SignalPane(right, self)
         matplotlib.rcParams.update(STYLE)
         self.figure = Figure(figsize=(7.8, 5.5), dpi=95)
         self.canvas = FigureCanvasTkAgg(self.figure, master=right)
-        self.canvas.get_tk_widget().pack(fill="both", expand=True, pady=(4, 7))
-        history = ttk.Frame(right)
+        footer = ttk.Frame(right)
+        footer.pack(side="bottom", fill="x")
+        history = ttk.Frame(footer)
         history.pack(fill="x")
         ttk.Label(history, textvariable=self.history_text, width=25).pack(side="left")
         self.history_bar = ttk.Scrollbar(history, orient="horizontal", command=self.scroll_history)
         self.history_bar.pack(side="left", fill="x", expand=True, padx=6)
         self.live_btn = ttk.Button(history, text="回到实时", command=self.follow_live)
         self.live_btn.pack(side="right")
-        self.log = tk.Listbox(right, height=5, font=("Consolas", 9), bg="#fbfaf7", fg="#3d3932",
+        self.log_button = ttk.Button(history, text="展开日志", style="Compact.TButton", command=self.toggle_log)
+        self.log_button.pack(side="right", padx=(0, 4))
+        self.log = tk.Listbox(footer, height=3, font=("Consolas", 9), bg="#fbfaf7", fg="#3d3932",
                               highlightthickness=1, highlightbackground="#d4cfc5", borderwidth=0)
-        self.log.pack(fill="x", pady=(5, 0))
+        self.canvas.get_tk_widget().pack(fill="both", expand=True, pady=(4, 7))
         self.last_log = ()
         self.mode_changed()
 
@@ -266,13 +256,42 @@ class Workbench:
         if ports and self.port.get() not in ports:
             self.port.set(ports[0])
 
-    def resize_device_list(self, event):
-        if event.widget is self.root:
-            visible = max(2, 8 - (max(0, 890 - event.height) + 25) // 26)
-            if int(self.tree.cget("height")) != visible:
-                self.tree.configure(height=visible)
-                if self.tree.exists(str(self.selected)):
-                    self.tree.see(str(self.selected))
+    def toggle_devices(self):
+        opened = not self.devices_open.get()
+        self.devices_open.set(opened)
+        self.device_toggle.set("收起设备列表" if opened else "展开设备列表")
+        if opened:
+            if self.tabs.winfo_manager():
+                self.device_list.pack(fill="x", before=self.tabs)
+            else:
+                self.device_list.pack(fill="x")
+            self.resize_device_list()
+            self.tree.see(str(self.selected))
+        else:
+            self.device_list.pack_forget()
+            self.resize_device_list()
+
+    def resize_device_list(self, event=None):
+        if event is not None and event.widget is not self.root:
+            return
+        visible = max(2, min(8, len(self.tree.get_children())))
+        if int(self.tree.cget("height")) != visible:
+            self.tree.configure(height=visible)
+        active_panel = self.tabs.nametowidget(self.tabs.select())
+        available = self.device_controls.winfo_height()
+        show_tabs = not self.devices_open.get() or available >= active_panel.winfo_reqheight() + 26 * visible + 125
+        if show_tabs and not self.tabs.winfo_manager():
+            self.tabs.pack(fill="both", expand=True)
+        elif not show_tabs and self.tabs.winfo_manager():
+            self.tabs.pack_forget()
+
+    def toggle_log(self):
+        if self.log.winfo_manager():
+            self.log.pack_forget()
+            self.log_button.configure(text="展开日志")
+        else:
+            self.log.pack(fill="x", pady=(5, 0))
+            self.log_button.configure(text="收起日志")
 
     def connect(self, simulation=False):
         if self.link:
@@ -294,7 +313,7 @@ class Workbench:
         self.position_settings.clear()
         self.sync_devices()
         self.position_speed.set(f"{self.device().default_position_speed:.6g}")
-        self.set_imu_axis()
+        self.signals.set_imu_axis()
         self.link_text.set("模拟数据" if simulation else f"{port} · 115200 8N1")
         self.render()
 
@@ -320,6 +339,10 @@ class Workbench:
                     self.link.write("IMU STREAM OFF")
                 if self.session.force_stream:
                     self.link.write("FORCE STREAM OFF")
+                if self.session.cable_stream:
+                    self.link.write("RING STREAM OFF")
+                if self.session.displacement_stream:
+                    self.link.write("DISP STREAM OFF")
             except (SerialException, OSError):
                 pass
         self.lost(None)
@@ -338,6 +361,10 @@ class Workbench:
         self.software_enabled.clear()
         if self.session:
             self.session.armed = False
+            self.session.invalidate_cable()
+            self.session.cable_stream = False
+            self.session.invalidate_displacement()
+            self.session.displacement_stream = False
             if self.session.experiment_active():
                 self.session.experiment.finish(self.session, "unconfirmed", "连接已断开，无法确认实验停机")
             self.recipes.write_result(self.session)
@@ -563,25 +590,15 @@ class Workbench:
             self.value.set(f"{target:g}")
             self.angle_scale_value.set(target)
 
-    def set_imu_axis(self):
-        if self.session:
-            self.session.imu_axis(self.imu_axis.get().lower(), -1 if self.imu_reverse.get() else 1)
-
     def stop_axis(self):
         self.software_enabled.discard(self.selected)
         self.run("stop_one", self.selected)
 
     def toggle_stream(self):
         if self.link:
-            self.run("torque_stream", None if self.session.stream is not None else self.selected)
+            return self.run("torque_stream", None if self.session.stream is not None else self.selected)
 
-    def toggle_force(self):
-        if self.session and not self.session.force_stream:
-            self.force_view.set(True)
-            self.change_force_view()
-        self.run("toggle_force")
-
-    def change_force_view(self):
+    def mark_plot_dirty(self):
         self.plot_dirty = True
         self.plot_due = 0
 
@@ -622,8 +639,11 @@ class Workbench:
         s, linked = self.session, bool(self.link)
         self.sync_devices()
         d = self.device()
+        devices = s.devices if s else default_devices()
+        online_count = sum(s.fresh(i) for i in devices) if linked else 0
+        self.device_summary.set(f"设备  {online_count} / {len(devices)} 在线")
         self.device_title.set(f"{d.id:02d}  {d.kind}  ·  CAN{d.bus}")
-        for i, device in (s.devices if s else default_devices()).items():
+        for i, device in devices.items():
             current = s.status.get(i) if s else None
             status = "在线" if linked and s.fresh(i) else "离线 / 失鲜" if linked and current else "待反馈"
             self.tree.item(str(i), values=("✓" if i in self.chart_nodes else "□", device.kind, f"CAN{device.bus}", status))
@@ -664,33 +684,11 @@ class Workbench:
         self._enable(self.position_max_btn, linked and edit_position_speed and d.position_limit is not None)
         speed_hint = s.position_speed_hint(d) if linked else "°/s"
         self.field_widgets["position_speed"][1].configure(text=f"位置速度 · {speed_hint}")
-        self._enable(self.imu_button, linked and not s.paused and not experiment)
-        self._enable(self.imu_axis_box, linked and not experiment)
-        self._enable(self.imu_sign, linked and not experiment)
-        self._enable(self.imu_zero, linked and not experiment and s.imu_is_fresh())
-        self.imu_text.set("关闭 IMU" if linked and s.imu_stream else "开启 IMU")
-        self._enable(self.force_button, linked and not s.paused and not experiment)
-        self.force_text.set("关闭六维力" if linked and s.force_stream else "开启六维力")
-        if linked and s.force_is_fresh():
-            values = "  ".join(f"{key.upper()} {number(s.force[key])}" for key in ("fx", "fy", "fz", "mx", "my", "mz"))
-            self.force_values.set(values + "  (力 N / 力矩 N·m)")
-        else:
-            self.force_values.set("六维力数据失鲜 / 无有效帧" if linked and s.force_stream else "六维力等待采集")
-        imu = s.imu if linked and s.imu_is_fresh() else {}
-        motion = s.imu_motion if linked and time.monotonic() - s.imu_motion.get("at", 0) < 1.3 else {}
-        self.imu_values.set("   ".join(f"{label} {number(imu.get(key))}°" for key, label in (
-            ("pitch", "Pitch"), ("roll", "Roll"), ("yaw", "Yaw"), ("joint_angle", "摆臂相对角"))) +
-            ("    失鲜 / 无数据" if linked and s.imu_stream and not imu else "") +
-            ("\n" + "    ".join(f"{label} " + " / ".join(number(motion.get(f"{key}_{axis}")) for axis in "xyz")
-                                 for key, label in (("gyro", "角速度 rad/s"), ("accel", "加速度 m/s²"))) if motion else ""))
-        self.recipes.render(s, linked, s.devices if s else default_devices())
-        self.stream_text.set(f"关闭 {s.stream:02d} 力矩采集" if linked and s.stream is not None else "采集所选 STW 力矩")
-        self._enable(self.stream_btn, linked and not s.paused and (s.stream is not None or online and d.kind == "STW"))
-        self._enable(self.figure_btn, bool(s and s.rows))
-        self._enable(self.csv_btn, bool(s and s.rows))
+        self.signals.render(s, linked, experiment, d, online)
+        self.recipes.render(s, linked, devices)
         if linked:
             self.notice.set(s.notice)
-        lines = tuple(s.log)[-5:] if s else ()
+        lines = tuple(s.log)[-3:] if s else ()
         if lines != self.last_log:
             self.log.delete(0, "end")
             for stamp, msg in lines:
@@ -745,9 +743,7 @@ class Workbench:
                     break
                 if stamp <= end:
                     rows.append(row)
-        metrics = METRICS + (IMU_METRIC,) if any("pitch" in row for row in rows) else METRICS
-        if self.force_view.get():
-            metrics = (METRICS[0], *FORCE_METRICS)
+        metrics = self.signals.metrics(rows, self.chart_nodes)
         draw(self.figure, rows[::-1], self.chart_nodes, limits, metrics, time_step=LIVE_TICK_S)
         self.canvas.draw_idle()
         self.plot_limits = limits
@@ -782,5 +778,6 @@ if __name__ == "__main__":
     app = Workbench(root)
     if smoke:
         app.connect(True)
+        app.signals.buttons["弹簧位移"].invoke()
         root.after(1400, lambda: (app.finish_close(), root.destroy()))
     root.mainloop()

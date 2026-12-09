@@ -1,4 +1,4 @@
-# 当前交接｜2026-12-05
+# 当前交接｜2026-12-09
 
 正在验证**自研双向绳驱关节模块**。8 号 STW 驱动卷轮，4 号 M2006 调节弹簧预紧。近期重点是六维力锁止加载、预紧分档对照和两侧弹簧变形记录。后续选定肘或膝做关节适配，长期目标是多模块协同驱动全身外骨骼。当前 Git 根目录为 `H750_STW_Learning/`，同级 `H750_VariableStiffness/` 是 M3508 独立方案，F743 为参考工程。
 
@@ -11,8 +11,10 @@
 | 预紧 M2006+C610 ID4 · CAN1 | 用户已用来调预紧。STM32 用电调反馈做输出轴速度 PI，上位机提供 0.2–10 s 点动。丝杠行程、回零、按毫米定位及档位重复性待量化。 |
 | DM-IMU · CAN1 | IMU 数据已用于摆臂角度记录。此前模块配置为主动上报 100 Hz，实验串口导出约 5 Hz，实际速率按数据核对。另有单关节姿态到位置的 FOLLOW 演示。 |
 | HKVL-75 六维力 | RS485 主动帧经 USART2 / PA3 接收，桌面工作台能实时显示和导出。12 月 4 日有带六维力的真机锁止 CSV。相关接线与命令见 [硬件接线](docs/09_硬件接线与设备配置.md) 和 [串口接口](docs/10_串口指令与接口说明.md)。 |
-| 双 TR11 位移 | 两只用 3V3/GND，左 PA0 / ADC1_IN16、右 PA1 / ADC1_IN17。用户已验证串口读数可用。`DISP STATUS` 单次读取，`DISP STREAM ON` 开启约 20 Hz 输出。`DISP ZERO` 记录基准，`DISP CAL LEFT <mm>`、`DISP CAL RIGHT <mm>` 分别标定，标定值在当次上电的 RAM 中。桌面实时曲线与实验 CSV 的双路位移集成待开展。 |
-| 桌面工作台 | Python 源码在 [tools/research_app/](tools/research_app/)。实验预设已用于台架，记录 `recipe.json`、`samples.csv`、`run.json`。现用 Windows 入口为 `build/ResearchAppPositionSpeed/H750-Research.exe`。固件常用入口为 `build/Debug/H750_STW_Learning.elf`，具体板载版本需结合启动回报核对。两个产物均由本机构建。 |
+| 双环形力与数字变送器 | 独立 USART3、PB10 TX / PB11 RX / PB14 DE，按 115200、8N1、站号 1 约 10 Hz 一次读取第 1、2 路。用户确认两路均按克标定。工作台「开启绳索拉力」通过 `RING STREAM ON` 获取 CH1 左侧、CH2 右侧数据，按乘以 0.00980665 显示 N，同步写入实验 CSV。CubeMX 副本生成、固件 ARM CPU 模拟 123 项及工作台模拟测试通过，工作台与实物的方向和量值待台架核对。 [接线与验收](docs/12_台架接线记录.md#5-双环形力传感器与数字变送器) |
+| 双 TR11 位移 | 本台架物理左侧接 PA1 / ADC1_IN17，右侧接 PA0 / ADC1_IN16。工作台按该映射显示、绘图、导出和发送标定命令，串口仍使用固件通道名。`DISP STREAM ON` 约 20 Hz，左右原始 ADC 和有效毫米数一同记录。毫米值和正方向由机械位移标定，固件重启清除标定。 |
+| 桌面工作台 | Python 源码在 [tools/research_app/](tools/research_app/)。左侧可折叠设备表，位置序列预设继续兼容旧 JSON，力矩序列与 MIT 模式在 [experiment.py](tools/research_app/experiment.py) 中预留注册入口。右侧集中管理采集、独立选择曲线、可选角度对照。实验记录 `recipe.json`、`samples.csv`、`run.json`。改版验证含 16 项单元测试、两个窗口尺寸的模拟界面及 CSV/SVG 导出。Windows 入口为 `build/ResearchAppPositionSpeed/H750-Research.exe`。固件常用入口为 `build/Debug/H750_STW_Learning.elf`，板载版本需结合启动回报核对。 |
+| 台架 LCD 与心跳灯 | 用户已验证 WeAct 官方屏幕例程能亮。台架固件对齐官方 SPI4 的 HAL 单线半双工发送，提供 `LCD STATUS`。PE10 背光用 TIM1_CH2N 低有效 PWM。屏幕为健康页，逐行显示双 CAN、IMU、STW8、C610 ID4、HKVL75 RS485 和 TR11 双路 ADC 的反馈或采集状态。顶行显示运行时间和急停。板载蓝灯 PE3 每 500 ms 翻转，PC13 为 K1 软件急停输入。健康页待上板验收。详见 [接线与验收](docs/09_硬件接线与设备配置.md#weact-板载-lcd)。 |
 
 ## 实验进度与下一步
 
@@ -27,5 +29,7 @@
 
 - 本次迁移基线包含 M2006、后续 STW/IMU 改动、六维力、双 TR11、桌面工作台、测试和交接文档。GitHub 主分支的实际版本可用 `git ls-remote origin refs/heads/main` 核对。先前的知识库提交为 `3c4ce30`。
 - 仓库保留 `电机.pdf`、`【4】原理图尺寸图/` 和 `thesis/` 中已有的参考资料。Windows 上位机按 [README 的打包方法](README.md#环境与编译) 从源码重建。
-- 本轮用 STM32 ARM GCC 14.3.1 在新的构建目录编译、链接当前工作区，**Debug、SelfTest、SimTest 均通过**。Debug FLASH **129,520 / 131,072 B**，剩 **1,552 B**。桌面 Python 单元测试 **11 项通过**。本轮验证范围是本机编译和桌面测试，板上断言、烧录、硬件回归和云端重建待执行。
+- 迁移基线用 STM32 ARM GCC 14.3.1 构建 Debug、SelfTest、SimTest，桌面 Python 单元测试 11 项通过。基线 Debug FLASH 为 129,520 B。
+- 12 月 8 日的 LCD 变更在本地工作区。接入双环形力之前，含 LCD 的 Debug 占用 FLASH **127,616 / 131,072 B**。含 LCD 和关闭 LCD 的 Debug 构建通过，CPU 模拟覆盖正常、失鲜、总线关闭、外设故障、急停和逐行刷新，M2006 CPU 回归 1200 通过。HAL 配置、背光寄存器和传输失败诊断在上一轮通过 CPU 模拟。新版实机显示、心跳灯和带载时序待确认。
+- 12 月 8 日接入环形力后的正常 Debug FLASH 为 **130,072 / 131,072 B**，剩 **1,000 B**。关闭 LCD 的 Debug、SelfTest、SimTest 均编译链接通过。USART3 实际电平、应答及传感器通道校准待台架确认。
 - 在另一台电脑或云端按 [协作指南](AGENTS.md) 和 [环境恢复](docs/08_开发环境与跨设备恢复.md) 核对分支和提交后重建。旧浏览器工作台在 `tools/workbench/`，Windows 主界面在 `tools/research_app/`。长期变更与历史记录见 [更新记录](CHANGELOG.md) 和 [历史交付](DELIVERY-motor-config-and-start-timeout.md)。

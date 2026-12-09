@@ -31,8 +31,24 @@ CSV_HEADERS += ("imu_pitch_deg", "imu_roll_deg", "imu_yaw_deg", "arm_relative_de
 CSV_FIELDS += ("force_fresh", "force_seq", "force_tick", "fx", "fy", "fz", "mx", "my", "mz")
 CSV_HEADERS += ("force6d_fresh", "force6d_seq", "stm32_force_rx_ms",
                 "force_fx_n", "force_fy_n", "force_fz_n", "force_mx_nm", "force_my_nm", "force_mz_nm")
+CSV_FIELDS += ("cable_fresh", "cable_seq", "cable_tick", "cable_left_g", "cable_right_g",
+               "cable_left_n", "cable_right_n")
+CSV_HEADERS += ("cable_fresh", "cable_seq", "stm32_cable_rx_ms", "cable_ch1_raw_g", "cable_ch2_raw_g",
+                "cable_left_tension_n", "cable_right_tension_n")
+CSV_FIELDS += ("disp_fresh", "disp_seq", "disp_tick", "disp_zero", "disp_left_raw", "disp_right_raw",
+               "disp_left_mm", "disp_right_mm")
+CSV_HEADERS += ("spring_disp_fresh", "spring_disp_seq", "stm32_disp_sample_ms", "spring_disp_zero_set",
+                "spring_left_adc", "spring_right_adc", "spring_left_compression_mm", "spring_right_compression_mm")
 IMU_METRIC = ("pitch", None, "IMU attitude (deg)")
 FORCE_METRICS = (("fx", None, "Sensor force (N)"), ("mx", None, "Sensor moment (N·m)"))
+CABLE_METRIC = ("cable_left_n", None, "Cable tension (N)")
+DISP_METRIC = ("disp_left_mm", None, "Spring displacement (mm)")
+DISP_ADC_METRIC = ("disp_left_raw", None, "Displacement ADC (counts)")
+PAIRED_SIGNALS = {
+    CABLE_METRIC[0]: ("cable_fresh", "cable_left_n", "cable_right_n", "Left cable (CH1)", "Right cable (CH2)"),
+    DISP_METRIC[0]: ("disp_fresh", "disp_left_mm", "disp_right_mm", "Left spring", "Right spring"),
+    DISP_ADC_METRIC[0]: ("disp_fresh", "disp_left_raw", "disp_right_raw", "Left ADC", "Right ADC"),
+}
 LIVE_WINDOW_S = 30
 LIVE_TICK_S = 5
 
@@ -49,7 +65,7 @@ def draw(fig: Figure, rows, selected, limits=None, metrics=METRICS, time_step=No
     fig.clear()
     fig.set_facecolor("white")
     timeline = fig.subplots(len(metrics), 1, squeeze=False)[:, 0]
-    fig.subplots_adjust(left=.145, right=.97, top=.95, bottom=.105, hspace=.76)
+    fig.subplots_adjust(left=.145, right=.97, top=.95, bottom=.105, hspace=.56 if time_step else .76)
     if limits is None and rows:
         first, last = min(row["t_s"] for row in rows), max(row["t_s"] for row in rows)
         padding = max(.05, (last - first) * .025)
@@ -65,21 +81,26 @@ def draw(fig: Figure, rows, selected, limits=None, metrics=METRICS, time_step=No
         ax.ticklabel_format(axis="x", style="plain", useOffset=False)
         ax.tick_params(direction="out", length=3, width=.65)
         ax.grid(axis="y", color="#dfddd8", linewidth=.45)
-        if measured in ("angle", "pitch", "fx", "mx"):
+        paired = PAIRED_SIGNALS.get(measured)
+        if paired or measured in ("angle", "pitch", "fx", "mx"):
             if measured == "angle":
                 channels = (("joint_angle", "Arm relative (IMU)", "#526348"),)
             elif measured == "pitch":
                 channels = tuple((key.lower(), key, color) for key, color in zip(("Pitch", "Roll", "Yaw"), INK))
+            elif paired:
+                _, left, right, left_label, right_label = paired
+                channels = ((left, left_label, INK[0]), (right, right_label, INK[1]))
             else:
                 channels = tuple((measured[0] + axis, measured[0].upper() + axis, color)
                                  for axis, color in zip("xyz", INK))
-            sensor_metric = measured in ("fx", "mx")
-            gap = .35 if sensor_metric else 1.3
+            freshness = paired[0] if paired else "force_fresh" if measured in ("fx", "mx") else None
+            gap = .35 if freshness else 1.3
             for key, title, color in channels:
                 t, y = [], []
                 ref = None
                 for row in rows:
-                    if row["node"] is not None or (key not in row and not (sensor_metric and row.get("force_fresh") == 0)):
+                    is_gap = freshness is not None and row.get(freshness) == 0
+                    if row["node"] is not None or (key not in row and not is_gap):
                         continue
                     stamp, value = row["t_s"], row.get(key)
                     current = tuple(row.get(field) for field in ("imu_axis", "imu_zero_deg", "imu_sign"))
@@ -90,7 +111,8 @@ def draw(fig: Figure, rows, selected, limits=None, metrics=METRICS, time_step=No
                     y.append(value if value is not None else float("nan"))
                     ref = current
                 if any(value == value for value in y):
-                    ax.plot(t, y, color=color, linewidth=1.15, label=title,
+                    ax.plot(t, y, color=color, linestyle="--" if paired and key == paired[2] else "-",
+                            linewidth=1.15, label=title,
                             marker="." if len(t) == 1 else None)
         for n, i in enumerate(selected if target else ()):
             color, dash = INK[n % len(INK)], DASH[n % len(DASH)]
@@ -127,8 +149,14 @@ def export_figure(path, rows, selected):
         metrics.append(IMU_METRIC)
     if any(r.get("force_fresh") == 1 for r in rows):
         metrics.extend(FORCE_METRICS)
+    if any(r.get("cable_fresh") == 1 for r in rows):
+        metrics.append(CABLE_METRIC)
+    if any(r.get(key) is not None for r in rows for key in ("disp_left_mm", "disp_right_mm")):
+        metrics.append(DISP_METRIC)
+    elif any(r.get("disp_fresh") == 1 for r in rows):
+        metrics.append(DISP_ADC_METRIC)
     if not metrics:
-        raise ValueError("没有可导出的电机、IMU 或六维力测量数据")
+        raise ValueError("没有可导出的电机或传感器测量数据")
     with rc_context(STYLE):
         fig = Figure(figsize=(6.9, max(2.45, 1.65 * len(metrics) + .4)), dpi=120)
         draw(fig, rows, selected, metrics=metrics)

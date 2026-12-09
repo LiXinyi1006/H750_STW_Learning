@@ -30,6 +30,13 @@ static bool Fresh(uint32_t now)
     return valid && gaps == handled_gaps && (uint32_t)(now - rx_tick) <= FRESH_MS;
 }
 
+Force6D_DataState Force6D_GetLinkState(uint32_t now)
+{
+    if (Fresh(now))
+        return FORCE6D_FRESH;
+    return frame_count != 0U ? FORCE6D_STALE : FORCE6D_WAITING;
+}
+
 static void ArmRx(void)
 {
     if (sensor_uart->RxState == HAL_UART_STATE_READY)

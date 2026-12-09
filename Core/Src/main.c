@@ -28,7 +28,11 @@
 #else
 #include "motor_test.h"
 #include "force6d.h"
+#include "ring_force.h"
 #include "spring_displacement.h"
+#if defined(BENCH_LCD_ENABLED)
+#include "lcd_dashboard.h"
+#endif
 #endif
 #include "bsp_key.h"
 /* USER CODE END Includes */
@@ -40,6 +44,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define HEARTBEAT_HALF_PERIOD_MS 500U
 
 /* USER CODE END PD */
 
@@ -57,8 +62,12 @@ FDCAN_HandleTypeDef hfdcan2;
 
 UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
+#if !defined(MOTOR_MANAGER_SELFTEST) && !defined(MOTOR_MANAGER_SIMTEST)
+UART_HandleTypeDef huart3;
+#endif
 
 /* USER CODE BEGIN PV */
+static uint32_t heartbeat_at;
 
 /* USER CODE END PV */
 
@@ -68,6 +77,9 @@ static void MPU_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_USART1_UART_Init(void);
 static void MX_USART2_UART_Init(void);
+#if !defined(MOTOR_MANAGER_SELFTEST) && !defined(MOTOR_MANAGER_SIMTEST)
+static void MX_USART3_UART_Init(void);
+#endif
 static void MX_FDCAN1_Init(void);
 static void MX_FDCAN2_Init(void);
 static void MX_ADC1_Init(void);
@@ -119,6 +131,9 @@ int main(void)
   MX_FDCAN2_Init();
   MX_USART2_UART_Init();
   MX_ADC1_Init();
+#if !defined(MOTOR_MANAGER_SELFTEST) && !defined(MOTOR_MANAGER_SIMTEST)
+  MX_USART3_UART_Init();
+#endif
   /* USER CODE BEGIN 2 */
   /* 板载按键在这里初始化，不放进任何一个应用入口：
    * 它是"板子怎么接的"，不是"应用拿它做什么"。三个入口都开，
@@ -147,7 +162,11 @@ int main(void)
     Error_Handler();
   }
   Force6D_Init(&huart2);
+  RingForce_Init(&huart3);
   SpringDisplacement_Init(&hadc1);
+#if defined(BENCH_LCD_ENABLED)
+  LcdDashboard_Init();
+#endif
 #endif
   /* USER CODE END 2 */
 
@@ -165,7 +184,17 @@ int main(void)
     MotorManagerSelfTest_Process();
 #else
     MotorTest_Process();
+#if defined(BENCH_LCD_ENABLED)
+    LcdDashboard_Process();
 #endif
+#endif
+    /* 每次完成主循环后检查心跳灯，CAN 离线或 LCD 故障时也可观察。 */
+    uint32_t now = HAL_GetTick();
+    if ((uint32_t)(now - heartbeat_at) >= HEARTBEAT_HALF_PERIOD_MS)
+    {
+      heartbeat_at = now;
+      HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
+    }
   }
   /* USER CODE END 3 */
 }
@@ -455,6 +484,28 @@ static void MX_USART2_UART_Init(void)
     Error_Handler();
   }
 }
+
+#if !defined(MOTOR_MANAGER_SELFTEST) && !defined(MOTOR_MANAGER_SIMTEST)
+static void MX_USART3_UART_Init(void)
+{
+  huart3.Instance = USART3;
+  huart3.Init.BaudRate = 115200;
+  huart3.Init.WordLength = UART_WORDLENGTH_8B;
+  huart3.Init.StopBits = UART_STOPBITS_1;
+  huart3.Init.Parity = UART_PARITY_NONE;
+  huart3.Init.Mode = UART_MODE_TX_RX;
+  huart3.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart3.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart3.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart3.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  huart3.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  /* PB14 由 USART 在发送前后拉高，4 个采样周期约 2.17 us。 */
+  if (HAL_RS485Ex_Init(&huart3, UART_DE_POLARITY_HIGH, 4U, 4U) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+#endif
 
 /**
   * @brief GPIO Initialization Function

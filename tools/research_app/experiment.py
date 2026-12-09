@@ -3,6 +3,12 @@ from dataclasses import dataclass
 
 from protocol import finite
 
+EXPERIMENT_MODE_LABELS = {
+    "position": "位置序列",
+    "torque": "力矩序列",
+    "mit": "MIT 阻抗",
+}
+
 
 @dataclass(frozen=True)
 class Step:
@@ -20,11 +26,16 @@ class Recipe:
     steps: tuple[Step, ...]
     preload: str = ""
     require_imu: bool = False
+    mode: str = "position"
 
     @classmethod
     def read(cls, data):
         if not isinstance(data, dict) or data.get("version") != 1:
             raise ValueError("请选择版本 1 的实验预设")
+        return experiment_runner(data.get("mode", "position")).read_recipe(data)
+
+    @classmethod
+    def read_position(cls, data):
         if not isinstance(data.get("steps"), (list, tuple)) or not 1 <= len(data["steps"]) <= 24:
             raise ValueError("添加 1–24 个位置步骤")
 
@@ -53,6 +64,22 @@ class Recipe:
 
 
 class Experiment:
+    read_recipe = Recipe.read_position
+
+    @staticmethod
+    def validate(session, recipe):
+        i = recipe.node
+        if session.experiment_active() or session.used or not session.ready(i):
+            raise ValueError("启动实验前停止手动运行，并等待在线和操作使能")
+        device, state = session.devices[i], session.status[i]
+        if device.kind != "STW" or state["state"] != 1 or not state["zero"] or state["rpm"] is None:
+            raise ValueError("实验使用已设软件零点、有速度反馈的 IDLE STW")
+        if any(not device.minimum <= step.angle <= device.maximum for step in recipe.steps):
+            raise ValueError(f"步骤角度超过节点 {i} 的范围 [{device.minimum:g}, {device.maximum:g}]°")
+        session._check_position_speed(device, recipe.speed)
+        if recipe.require_imu and (not session.imu_is_fresh() or session.imu_reference["zero"] is None):
+            raise ValueError("先打开 IMU 采集，选择安装轴并设摆臂零点")
+
     def __init__(self, recipe, now, imu_reference):
         self.recipe = recipe
         self.imu_reference = dict(imu_reference)
@@ -78,6 +105,10 @@ class Experiment:
     def log(self, session, text):
         self.events.append(dict(t_s=round(session.clock() - session.start, 4), text=text))
         session.info(text)
+
+    def start(self, session):
+        self.log(session, f"开始位置实验 · 节点 {self.recipe.node} · 轨迹上限 {self.recipe.speed:g} °/s")
+        session.command(self.recipe.node, "position", self.recipe.speed, experiment=True)
 
     def request_end(self, session, result, reason):
         if not self.active or self.phase == "stopping":
@@ -173,3 +204,14 @@ class Experiment:
             session.stop_one(self.recipe.node, "实验终止：目标被操作门控拒绝", result="failed")
             return
         self.log(session, f"第 {self.cycle + 1} 轮 · 步骤 {self.index + 1} 目标 {step.angle:g}°")
+
+
+# 仅注册已实现并具备固件门控的序列。新增模式需提供自己的校验、启动及轮询。
+EXPERIMENT_RUNNERS = {"position": Experiment}
+
+
+def experiment_runner(mode):
+    if isinstance(mode, str) and mode in EXPERIMENT_RUNNERS:
+        return EXPERIMENT_RUNNERS[mode]
+    label = EXPERIMENT_MODE_LABELS.get(mode, mode) if isinstance(mode, str) else mode
+    raise ValueError(f"当前无法运行此实验模式：{label}")

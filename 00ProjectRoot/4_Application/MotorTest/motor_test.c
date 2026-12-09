@@ -1,6 +1,10 @@
 #include "motor_test.h"
 #include "force6d.h"
+#include "ring_force.h"
 #include "spring_displacement.h"
+#if defined(BENCH_LCD_ENABLED)
+#include "bsp_lcd.h"
+#endif
 #include "motor_manager.h"
 #include "motion_observer.h"
 #include "imu_demo.h" /* IMU演示：只读，不产生任何电机命令 */
@@ -9,7 +13,6 @@
 #include "m2006.h" /* 设备列表复用M2006实际速度上限 */
 #include "bsp_uart.h" /* 串口字节由板级中断缓冲区提供 */
 #include "bsp_key.h"  /* 板载按键：急停的触发源。管理层不认识它 */
-#include "main.h" /* 应用决定LED提示，设备驱动不依赖板载LED */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -2005,9 +2008,35 @@ static void HandleLine(char *line)
     if (*args != '\0') *args++ = '\0';
     while (isspace((unsigned char)*args)) args++;
 
+#if defined(BENCH_LCD_ENABLED)
+    if (strcmp(line, "LCD") == 0 && strcmp(args, "STATUS") == 0)
+    {
+        BSP_LCD_Status lcd = BSP_LCD_GetStatus();
+        if (lcd.state == BSP_LCD_SPI_INIT_FAILED || lcd.state == BSP_LCD_SPI_TX_FAILED)
+        {
+            char reply[100];
+            snprintf(reply, sizeof(reply), "LCD SPI %s FAIL cmd=0x%02X phase=%s hal=%u err=0x%08lX\r\n",
+                     lcd.state == BSP_LCD_SPI_INIT_FAILED ? "INIT" : "TX",
+                     (unsigned)lcd.command, lcd.data_phase ? "DATA" : "CMD",
+                     (unsigned)lcd.hal_status, (unsigned long)lcd.hal_error);
+            UART_Print(reply);
+        }
+        else if (lcd.state == BSP_LCD_FRAME_SENT)
+            UART_Print("LCD SPI FRAME SENT, BACKLIGHT PWM ON\r\n");
+        else
+            UART_Print("LCD STARTING\r\n");
+        return;
+    }
+#endif
+
     if (strcmp(line, "FORCE") == 0)
     {
         Force6D_HandleCommand(args);
+        return;
+    }
+    if (strcmp(line, "RING") == 0)
+    {
+        RingForce_HandleCommand(args);
         return;
     }
     if (strcmp(line, "DISP") == 0)
@@ -2398,6 +2427,7 @@ HAL_StatusTypeDef MotorTest_Init(FDCAN_HandleTypeDef *can1,
     UART_Print("STOP ALL = REQUEST IDLE FOR ALL CONFIGURED MOTORS\r\n");
     UART_Print("GROUP EXAMPLE: GROUP 8:5 1:-5\r\n");
     UART_Print("CAN = BUS DIAGNOSTICS (READ ONLY)\r\n");
+    UART_Print("RING STATUS / RING STREAM ON|OFF = TWO LOAD CELLS ON USART3\r\n");
     UART_Print("TSTREAM <STW-ID> / TSTREAM OFF = DRIVE TORQUE TELEMETRY\r\n");
     UART_Print("BOARD KEY = EMERGENCY STOP: LATCHES, STOPS ALL; "
                "ESTOP CLEAR TO RESUME\r\n");
@@ -2474,15 +2504,11 @@ void MotorTest_Process(void)
     /* 再收一次反馈：命令刚处理完，尽早把新到的心跳和位置拿进来 */
     MotorManager_Process();
 
-    /* 心跳活动指示：一个主循环周期内收到多个心跳只翻转一次 */
     /* 单次5ms调度；同时检查管理层急停与已启用的主机超时。 */
     M2006App_Process();
     Force6D_Poll();
+    RingForce_Poll();
     SpringDisplacement_Process();
-    if (MotorManager_TakeHeartbeatActivity() != 0U)
-    {
-        HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
-    }
 
     /* 诊断用的发送压力测试：独立于电机状态机，按自己的节奏推进 */
     ProcessBurst();

@@ -26,10 +26,11 @@ static struct {
 } motor;
 
 static void Print(const char *s) { if (motor.print != NULL) motor.print(s); }
-static uint8_t Online(uint32_t now)
+uint8_t M2006App_IsOnline(uint32_t now)
 {
     return motor.frames != 0U && (uint32_t)(now - motor.feedback_tick) <= FEEDBACK_MS;
 }
+
 static void Feedback(uint8_t bus, const BSP_CAN_Frame *frame, void *user)
 {
     (void)user;
@@ -77,7 +78,7 @@ static void Start(float rpm)
         Print("M2006 REJECTED: OUTPUT RPM MUST BE -100..100\r\n"); return;
     }
     if (rpm == 0.0f) { M2006App_Stop(); Print("M2006 ZERO CURRENT REQUESTED\r\n"); return; }
-    if (!motor.ready || !Online(HAL_GetTick()) || motor.frames < 3U) {
+    if (!motor.ready || !M2006App_IsOnline(HAL_GetTick()) || motor.frames < 3U) {
         Print("M2006 REJECTED: NO FRESH FEEDBACK; CHECK CAN1 / C610 ID4\r\n"); return;
     }
     if (MotorManager_IsEmergencyStopped()) {
@@ -105,7 +106,7 @@ void M2006App_Process(void)
         uint32_t timeout = MotorManager_GetHostTimeout();
         const char *fault = NULL;
         if (MotorManager_IsEmergencyStopped()) fault = "ESTOP";
-        else if (!Online(now)) fault = "FEEDBACK LOST";
+        else if (!M2006App_IsOnline(now)) fault = "FEEDBACK LOST";
         else if (timeout != 0U && (uint32_t)(now - motor.host_tick) > timeout) fault = "HOST LOST";
         else if (elapsed > 50U) fault = "CONTROL DELAY";
         else if ((uint32_t)(now - motor.tx_ok_tick) > TX_FAIL_MS) fault = "TX TIMEOUT";
@@ -139,7 +140,7 @@ void M2006App_PrintStatus(void)
     char s[240];
     uint32_t now = HAL_GetTick();
     snprintf(s, sizeof(s), "M2006 ID=4 CAN1 %s run=%u stop_pending=%u target=%.2f ramp=%.2f output_rpm=%.2f rotor_rpm=%d cmd_mA=%d frames=%lu age=%lums reason=%s\r\n",
-        Online(now) ? "ONLINE" : "OFFLINE", motor.running, motor.zero_pending,
+        M2006App_IsOnline(now) ? "ONLINE" : "OFFLINE", motor.running, motor.zero_pending,
         (double)motor.control.target_rpm, (double)motor.control.ramp_rpm,
         (double)((float)motor.feedback.rotor_rpm / M2006_GEAR_RATIO),
         (int)motor.feedback.rotor_rpm, (int)motor.current_ma,

@@ -4,8 +4,8 @@ import math
 import re
 import time
 
-from protocol import default_devices, decode, finite
-from experiment import Experiment
+from protocol import DISPLACEMENT_CHANNEL, default_devices, decode, finite
+from experiment import experiment_runner
 
 
 M2006_JOG_MIN_S = .2
@@ -38,6 +38,12 @@ class Session:
         self.imu_stream = False
         self.force = {}
         self.force_stream = False
+        self.cable = {}
+        self.cable_stream = False
+        self.displacement = {}
+        self.displacement_stream = False
+        self.displacement_state = ""
+        self.displacement_notice = ""
         self.imu_reference = {"axis": "pitch", "zero": None, "sign": 1}
         self.experiment = None
         self.used = set()
@@ -91,24 +97,14 @@ class Session:
         return self.experiment is not None and self.experiment.active
 
     def validate_experiment(self, recipe):
-        i = recipe.node
-        if self.experiment_active() or self.used or not self.ready(i):
-            raise ValueError("启动实验前停止手动运行，并等待在线和操作使能")
-        d, s = self.devices[i], self.status[i]
-        if d.kind != "STW" or s["state"] != 1 or not s["zero"] or s["rpm"] is None:
-            raise ValueError("实验使用已设软件零点、有速度反馈的 IDLE STW")
-        if any(not d.minimum <= step.angle <= d.maximum for step in recipe.steps):
-            raise ValueError(f"步骤角度超过节点 {i} 的范围 [{d.minimum:g}, {d.maximum:g}]°")
-        self._check_position_speed(d, recipe.speed)
-        if recipe.require_imu and (not self.imu_is_fresh() or self.imu_reference["zero"] is None):
-            raise ValueError("先打开 IMU 采集，选择安装轴并设摆臂零点")
+        runner = experiment_runner(recipe.mode)
+        runner.validate(self, recipe)
+        return runner
 
     def start_experiment(self, recipe):
-        self.validate_experiment(recipe)
-        i = recipe.node
-        self.experiment = Experiment(recipe, self.clock(), self.imu_reference)
-        self.experiment.log(self, f"开始实验 · 节点 {i} · 轨迹上限 {recipe.speed:g} °/s")
-        self.command(i, "position", recipe.speed, experiment=True)
+        runner = self.validate_experiment(recipe)
+        self.experiment = runner(recipe, self.clock(), self.imu_reference)
+        self.experiment.start(self)
 
     def imu_is_fresh(self):
         return (self.imu_stream and self.clock() - self.imu.get("at", -math.inf) < 1.3
@@ -127,6 +123,52 @@ class Session:
     def force_is_fresh(self):
         return (self.force_stream and self.force.get("force_fresh") == 1
                 and self.clock() - self.force["at"] < .5)
+
+    def toggle_cable(self):
+        if self.paused or self.experiment_active():
+            raise ValueError("实验或暂停通信时保持采集设置")
+        self.line("RING STREAM OFF" if self.cable_stream else "RING STREAM ON")
+
+    def cable_is_fresh(self):
+        return (self.cable_stream and self.cable.get("cable_fresh") == 1
+                and self.clock() - self.cable["at"] < .5)
+
+    def invalidate_cable(self):
+        if self.cable.get("cable_fresh") == 1:
+            self._save(None, {"cable_fresh": 0})
+        self.cable = {}
+
+    def toggle_displacement(self):
+        if self.paused or self.experiment_active():
+            raise ValueError("实验或暂停通信时保持采集设置")
+        self.displacement_state = ""
+        self.line("DISP STREAM OFF" if self.displacement_stream else "DISP STREAM ON")
+
+    def displacement_is_fresh(self):
+        return bool(self.displacement_stream and self.displacement
+                    and self.clock() - self.displacement["at"] < .5)
+
+    def invalidate_displacement(self, state=""):
+        if self.displacement:
+            self._save(None, {"disp_fresh": 0})
+        self.displacement = {}
+        self.displacement_state = state
+
+    def set_displacement_reference(self, side=None, mm=None):
+        if self.experiment_active() or self.paused or self.used or self.pending or self.must_stop:
+            raise ValueError("停止电机及实验后再标定位移")
+        if not self.displacement_is_fresh():
+            raise ValueError("开启弹簧位移采集，等待新鲜的 ADC 读数")
+        if side is None:
+            self.line("DISP ZERO")
+        else:
+            delta = finite(mm)
+            channel = DISPLACEMENT_CHANNEL.get(side)
+            if channel is None or delta is None or not .5 <= abs(delta) <= 50:
+                raise ValueError("请输入已知的位移量，绝对值 0.5–50 mm")
+            if not self.displacement["disp_zero"]:
+                raise ValueError("先在机械参考状态设置左右零点")
+            self.line(f"DISP CAL {channel} {delta:.7g}")
 
     def imu_axis(self, axis, sign):
         if not self.experiment_active() and (axis, sign) != (self.imu_reference["axis"], self.imu_reference["sign"]):
@@ -190,6 +232,29 @@ class Session:
                 self._save(None, {"force_fresh": 0})
             self.force_stream = data
             self.force = {}
+        elif kind == "cable" and self.cable_stream:
+            if data["cable_fresh"] == 0:
+                self.invalidate_cable()
+            elif (self.cable.get("cable_seq"), self.cable.get("cable_tick")) != (
+                    data["cable_seq"], data["cable_tick"]):
+                self.cable = {**data, "at": self.clock()}
+                self._save(None, data)
+        elif kind == "cable_stream":
+            if not data:
+                self.invalidate_cable()
+            self.cable_stream = data
+        elif kind == "disp_stream":
+            if not data:
+                self.invalidate_displacement()
+            self.displacement_stream = data
+        elif kind == "disp" and self.displacement_stream:
+            if data["disp_fresh"] == 0:
+                self.invalidate_displacement(data["disp_state"])
+            elif data.pop("disp_stream") and (self.displacement.get("disp_seq"),
+                    self.displacement.get("disp_tick")) != (data["disp_seq"], data["disp_tick"]):
+                self.displacement = {**data, "at": self.clock()}
+                self.displacement_state = ""
+                self._save(None, data)
         elif kind == "target" and data["angle_target"] is not None and self.confirmed.get(i) == "position":
             self._save(i, {"angle_target": data["angle_target"]})
         elif kind == "watchdog":
@@ -274,7 +339,23 @@ class Session:
             self.confirmed.pop(i, None)
             if self.armed and self.used and not self.must_stop:
                 self.stop_all()
+        elif line.startswith(("DISP ZERO ", "DISP CAL ")):
+            labels = {"DISP ZERO OK": "已记录左右零点",
+                      f"DISP CAL {DISPLACEMENT_CHANNEL['LEFT']} OK": "左侧标定成功",
+                      f"DISP CAL {DISPLACEMENT_CHANNEL['RIGHT']} OK": "右侧标定成功",
+                      "DISP CAL REJECTED: ADC CHANGE TOO SMALL": "位移产生的 ADC 变化太小",
+                      "DISP CAL REJECTED: ZERO AND FRESH ADC SAMPLE REQUIRED": "需要先设零并获得新鲜采样",
+                      "DISP ZERO REJECTED: FRESH ADC SAMPLE REQUIRED": "没有可用于设零的新鲜采样"}
+            if line.endswith(" OK"):
+                self.invalidate_displacement()
+            self.displacement_notice = labels.get(line, line)
+            self.info(self.displacement_notice)
         elif line.startswith("BUILD "):
+            self.invalidate_cable()
+            self.cable_stream = False
+            self.invalidate_displacement()
+            self.displacement_stream = False
+            self.displacement_notice = "固件已重启，位移零点和标定已清除"
             if self.experiment_active():
                 self.experiment.finish(self, "unconfirmed", "设备复位，无法确认实验停机")
             self.armed = False
@@ -487,6 +568,10 @@ class Session:
 
     def poll(self, selected):
         now = self.clock()
+        if self.cable and not self.cable_is_fresh():
+            self.invalidate_cable()
+        if self.displacement and not self.displacement_is_fresh():
+            self.invalidate_displacement("STALE")
         if self.arming and now >= self.arming:
             self.arming = 0
             self.info("未收到固件失联保护回报，操作权限保持关闭")

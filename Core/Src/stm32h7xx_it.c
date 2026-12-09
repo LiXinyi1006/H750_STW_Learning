@@ -59,6 +59,9 @@
 extern ADC_HandleTypeDef hadc1;
 extern UART_HandleTypeDef huart1;
 extern UART_HandleTypeDef huart2;
+#if !defined(MOTOR_MANAGER_SELFTEST) && !defined(MOTOR_MANAGER_SIMTEST)
+extern UART_HandleTypeDef huart3;
+#endif
 /* USER CODE BEGIN EV */
 
 /* USER CODE END EV */
@@ -224,6 +227,13 @@ void USART2_IRQHandler(void)
 {
   HAL_UART_IRQHandler(&huart2);
 }
+
+#if !defined(MOTOR_MANAGER_SELFTEST) && !defined(MOTOR_MANAGER_SIMTEST)
+void USART3_IRQHandler(void)
+{
+  HAL_UART_IRQHandler(&huart3);
+}
+#endif
 
 /* USER CODE BEGIN 1 */
 

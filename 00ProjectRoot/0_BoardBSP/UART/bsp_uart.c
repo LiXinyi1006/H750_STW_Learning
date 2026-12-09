@@ -1,6 +1,7 @@
 #include "bsp_uart.h"
 #if !defined(MOTOR_MANAGER_SELFTEST) && !defined(MOTOR_MANAGER_SIMTEST)
 #include "force6d.h"
+#include "ring_force.h"
 #endif
 
 #include <stdio.h>
@@ -232,7 +233,14 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     if (huart != rx_uart)
     {
 #if !defined(MOTOR_MANAGER_SELFTEST) && !defined(MOTOR_MANAGER_SIMTEST)
-        Force6D_RxComplete(huart);
+        if (huart->Instance == USART3)
+        {
+            RingForce_RxComplete(huart);
+        }
+        else
+        {
+            Force6D_RxComplete(huart);
+        }
 #endif
         return;
     }
@@ -280,7 +288,14 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
     if (huart != rx_uart)
     {
 #if !defined(MOTOR_MANAGER_SELFTEST) && !defined(MOTOR_MANAGER_SIMTEST)
-        Force6D_RxError(huart);
+        if (huart->Instance == USART3)
+        {
+            RingForce_RxError(huart);
+        }
+        else
+        {
+            Force6D_RxError(huart);
+        }
 #endif
         return;
     }

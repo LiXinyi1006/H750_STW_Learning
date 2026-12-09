@@ -13,6 +13,8 @@ void M2006App_Process(void);
 void M2006App_Stop(void);
 void M2006App_PrintStatus(void);
 void M2006App_HandleCommand(const char *args);
+/* Recent valid C610 feedback for ID 4. */
+uint8_t M2006App_IsOnline(uint32_t now);
 /* S/R/X/STATUS 4兼容入口；只接收已经由调用方解析出的命令名。 */
 int M2006App_HandleLegacy(const char *name, const char *args);
 #endif

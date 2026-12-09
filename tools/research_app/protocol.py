@@ -4,6 +4,10 @@ import math
 import re
 
 FORCE_AXES = ("fx", "fy", "fz", "mx", "my", "mz")
+# P1 标定以克为整数单位。保留原始符号，便于发现零点或安装方向问题。
+NEWTONS_PER_GRAM = 0.00980665
+# 台架物理左右对应的固件 ADC 通道名。标定写入也通过同一张表定位。
+DISPLACEMENT_CHANNEL = {"LEFT": "RIGHT", "RIGHT": "LEFT"}
 
 
 @dataclass(frozen=True)
@@ -58,6 +62,35 @@ def decode(line):
         return ("force", None, {"force_fresh": 0})
     if line in ("FORCE STREAM ON", "FORCE STREAM OFF"):
         return ("force_stream", None, line.endswith("ON"))
+    if line.startswith("RING fresh="):
+        if (match := re.fullmatch(
+                r"RING fresh=1 seq=([0-9]{1,10}) t_ms=([0-9]{1,10}) "
+                r"ch1_raw=(-?[0-9]{1,10}) ch2_raw=(-?[0-9]{1,10})", line)):
+            seq, tick, left, right = map(int, match.groups())
+            if (seq <= 0xFFFFFFFF and tick <= 0xFFFFFFFF and
+                    all(-0x80000000 <= value <= 0x7FFFFFFF for value in (left, right))):
+                return ("cable", None, dict(cable_fresh=1, cable_seq=seq, cable_tick=tick,
+                        cable_left_g=left, cable_right_g=right,
+                        cable_left_n=left * NEWTONS_PER_GRAM, cable_right_n=right * NEWTONS_PER_GRAM))
+        return ("cable", None, {"cable_fresh": 0})
+    if line in ("RING STREAM ON", "RING STREAM OFF"):
+        return ("cable_stream", None, line.endswith("ON"))
+    if line in ("DISP STREAM ON", "DISP STREAM OFF"):
+        return ("disp_stream", None, line.endswith("ON"))
+    if line.startswith("DISP fresh="):
+        left_key, right_key = (DISPLACEMENT_CHANNEL[side].lower() for side in ("LEFT", "RIGHT"))
+        seq, tick, left, right = (f.get(key, "") for key in ("seq", "t_ms", f"{left_key}_raw", f"{right_key}_raw"))
+        if (f.get("fresh") == "1" and all(re.fullmatch(r"[0-9]{1,10}", v) for v in (seq, tick, left, right))
+                and f.get("zero") in ("0", "1")):
+            seq, tick, left, right = map(int, (seq, tick, left, right))
+            if seq <= 0xFFFFFFFF and tick <= 0xFFFFFFFF and left <= 4095 and right <= 4095:
+                zeroed = f["zero"] == "1"
+                return ("disp", None, dict(disp_fresh=1, disp_seq=seq, disp_tick=tick, disp_zero=int(zeroed),
+                        disp_left_raw=left, disp_right_raw=right,
+                        disp_left_mm=finite(f.get(f"{left_key}_mm")) if zeroed else None,
+                        disp_right_mm=finite(f.get(f"{right_key}_mm")) if zeroed else None,
+                        disp_stream=f.get("stream") == "ON"))
+        return ("disp", None, {"disp_fresh": 0, "disp_state": f.get("state", "INVALID")})
     if line.startswith("IMU fresh="):
         angles = {axis: finite(f.get(axis)) if f.get("fresh") == "1" else None
                   for axis in ("pitch", "roll", "yaw")}

@@ -2,7 +2,7 @@ from dataclasses import dataclass
 import math
 import time
 
-from protocol import default_devices
+from protocol import default_devices, finite
 
 
 @dataclass
@@ -33,6 +33,16 @@ class Demo:
         self.force_stream = False
         self.last_force = self.last
         self.force_seq = 0
+        self.cable_stream = False
+        self.last_cable = self.last
+        self.cable_seq = 0
+        self.disp_stream = False
+        self.last_disp = self.last
+        self.disp_started = self.last
+        self.disp_seq = 0
+        self.disp_raw = [2100, 2050]
+        self.disp_zero = None
+        self.disp_scale = [None, None]
         self.arm_angle = 0.
         self.wd = 0
 
@@ -63,6 +73,25 @@ class Demo:
         elif cmd == "FORCE":
             self.force_stream = parts[-1] == "ON"
             self.inbox.append("FORCE STREAM ON" if self.force_stream else "FORCE STREAM OFF")
+        elif cmd == "RING":
+            self.cable_stream = parts[-1] == "ON"
+            self.inbox.append("RING STREAM ON" if self.cable_stream else "RING STREAM OFF")
+        elif cmd == "DISP":
+            if parts[1] == "STREAM":
+                self.disp_stream = parts[2] == "ON"
+                self.inbox.append(f"DISP STREAM {parts[2]}")
+            elif parts[1] == "ZERO":
+                self.disp_zero = self.disp_raw.copy()
+                self.inbox.append("DISP ZERO OK")
+            elif parts[1] == "CAL" and self.disp_zero is not None:
+                side = int(parts[2] == "RIGHT")
+                delta = self.disp_raw[side] - self.disp_zero[side]
+                mm = finite(parts[3])
+                if mm is not None and .5 <= abs(mm) <= 50 and abs(delta) >= 16:
+                    self.disp_scale[side] = mm / delta
+                    self.inbox.append(f"DISP CAL {parts[2]} OK")
+                else:
+                    self.inbox.append("DISP CAL REJECTED: ADC CHANGE TOO SMALL")
         elif cmd == "STOP":
             for i in self.axes:
                 self._stop(i)
@@ -142,6 +171,26 @@ class Demo:
             self.inbox.append(f"FORCE fresh=1 seq={self.force_seq} t_ms={int(now * 1000)} "
                               f"fx={load:.4f} fy={load / 3:.4f} fz={2 * load:.4f} "
                               f"mx={load / 10:.4f} my={load / 20:.4f} mz={load / 5:.4f}")
+        if self.cable_stream and now - self.last_cable >= .1:
+            self.last_cable = now
+            self.cable_seq += 1
+            load_g = int(240 * math.sin(now * 2))
+            self.inbox.append(f"RING fresh=1 seq={self.cable_seq} t_ms={int(now * 1000) & 0xFFFFFFFF} "
+                              f"ch1_raw={1200 + load_g} ch2_raw={1000 - load_g}")
+        if self.disp_stream and now - self.last_disp >= .05:
+            self.last_disp = now
+            self.disp_seq += 1
+            shift = round(120 * math.sin(now - self.disp_started))
+            self.disp_raw[:] = (2100 + shift, 2050 - shift)
+            values = ["NA", "NA"]
+            if self.disp_zero is not None:
+                for i, scale in enumerate(self.disp_scale):
+                    if scale is not None:
+                        values[i] = f"{(self.disp_raw[i] - self.disp_zero[i]) * scale:.3f}"
+            self.inbox.append(f"DISP fresh=1 seq={self.disp_seq} t_ms={int(now * 1000) & 0xFFFFFFFF} "
+                              f"left_raw={self.disp_raw[0]} right_raw={self.disp_raw[1]} "
+                              f"left_mm={values[0]} right_mm={values[1]} zero={int(self.disp_zero is not None)} "
+                              "errors=0 stream=ON")
         if self.stream is not None and now - self.last_sample >= .1:
             self.last_sample = now
             i = self.stream

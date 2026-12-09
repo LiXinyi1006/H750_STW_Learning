@@ -43,6 +43,15 @@ static bool SampleFresh(uint32_t now)
     return have_sample && (uint32_t)(now - sample_at) <= SAMPLE_FRESH_MS;
 }
 
+SpringDisplacement_AdcState SpringDisplacement_GetAdcState(uint32_t now)
+{
+    if (sensor_adc == NULL)
+        return DISP_ADC_FAILED;
+    if (SampleFresh(now))
+        return DISP_ADC_SAMPLING;
+    return have_sample ? DISP_ADC_STALE : DISP_ADC_WAITING;
+}
+
 static void FormatMm(char *text, size_t size, unsigned channel)
 {
     if (!have_zero || mm_per_count[channel] == 0.0f)
