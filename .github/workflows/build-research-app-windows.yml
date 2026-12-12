@@ -1,0 +1,93 @@
+name: Build H750 Research for Windows
+
+on:
+  push:
+    branches:
+      - codex/h750-windows-build
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      APP_EXE: build/ResearchAppPositionSpeed/H750-Research.exe
+    steps:
+      - name: Check out the verified source
+        uses: actions/checkout@v4
+        with:
+          ref: 5fd1fd486890f0c170239ed09e4e98ed256a660b
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      - name: Install dependencies
+        run: python -m pip install -r tools/research_app/requirements.txt pyinstaller==6.22.3
+
+      - name: Run workbench tests
+        run: python -m unittest discover -s tests/research_app -v
+
+      - name: Package the executable
+        run: |
+          python -m PyInstaller --onefile --windowed --name H750-Research --distpath build/ResearchAppPositionSpeed --workpath build/ResearchAppPositionSpeedPackage --specpath build tools/research_app/main.py
+
+      - name: Check that the workbench window opens
+        run: |
+          $exe = Get-Item -LiteralPath $env:APP_EXE
+          $process = Start-Process -FilePath $exe.FullName -PassThru
+          try {
+            $window = $null
+            $deadline = (Get-Date).AddSeconds(45)
+            do {
+              Start-Sleep -Milliseconds 500
+              $process.Refresh()
+              if ($process.HasExited) {
+                throw "The executable exited during startup with code $($process.ExitCode)."
+              }
+              # PyInstaller one-file mode starts a child process that owns the Tk window.
+              $window = Get-Process -Name H750-Research -ErrorAction SilentlyContinue |
+                Where-Object { $_.MainWindowTitle -like 'H750*' -and $_.Responding } |
+                Select-Object -First 1
+            } until ($window -or (Get-Date) -ge $deadline)
+
+            if (-not $window) {
+              throw 'The workbench window did not open within 45 seconds.'
+            }
+            Write-Host "Opened $($window.MainWindowTitle)"
+            [void]$window.CloseMainWindow()
+            if (-not $process.WaitForExit(10000)) {
+              throw 'The workbench did not close within 10 seconds.'
+            }
+            if ($process.ExitCode -ne 0) {
+              throw "The workbench exited with code $($process.ExitCode)."
+            }
+          } finally {
+            Get-Process -Name H750-Research -ErrorAction SilentlyContinue |
+              Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Record the source and checksum
+        run: |
+          $exe = Get-Item -LiteralPath $env:APP_EXE
+          $checksum = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe.FullName).Hash.ToLowerInvariant()
+          "$checksum  $($exe.Name)" |
+            Set-Content -LiteralPath (Join-Path $exe.DirectoryName 'SHA256SUMS.txt') -Encoding ascii
+          (git rev-parse HEAD) |
+            Set-Content -LiteralPath (Join-Path $exe.DirectoryName 'source-commit.txt') -Encoding ascii
+          Write-Host "SHA-256 $checksum"
+
+      - name: Upload the Windows download
+        uses: actions/upload-artifact@v4
+        with:
+          name: H750-Research-windows-x64-5fd1fd4
+          path: build/ResearchAppPositionSpeed/
+          if-no-files-found: error
